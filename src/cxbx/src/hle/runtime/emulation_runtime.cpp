@@ -12287,7 +12287,9 @@ static bool EmuTryEmulateMmioAccess(LPEXCEPTION_POINTERS e)
             return true;
         }
 
-        if(AccessType == 0 && Instruction[0] == 0x8B)
+        // MOV and AND r32, r/m32. OHCI masks the root hub descriptor
+        // directly from the device into a register (opcode 23).
+        if(AccessType == 0 && (Instruction[0] == 0x8B || Instruction[0] == 0x23))
         {
             ULONG Address = 0;
             ULONG OperandLength = 0;
@@ -12296,7 +12298,13 @@ static bool EmuTryEmulateMmioAccess(LPEXCEPTION_POINTERS e)
                Address == FaultAddress)
             {
                 ULONG Value = EmuReadMmio(FaultAddress, 4);
-                EmuSetContextRegister(e->ContextRecord, (Instruction[1] >> 3) & 0x07, Value);
+                const ULONG Reg = (Instruction[1] >> 3) & 0x07;
+                if(Instruction[0] == 0x23)
+                {
+                    Value &= EmuContextRegister(e->ContextRecord, Reg);
+                    EmuSetTestFlags(e->ContextRecord, Value, 0x80000000);
+                }
+                EmuSetContextRegister(e->ContextRecord, Reg, Value);
                 e->ContextRecord->Eip += OperandLength;
 
                 if(EmuMmioTraceEnabled())
