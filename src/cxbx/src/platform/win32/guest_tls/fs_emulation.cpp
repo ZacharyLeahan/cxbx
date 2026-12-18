@@ -307,6 +307,10 @@ void EmuGenerateFS(Xbe::TLS* pTLS, void* pTLSData)
     // ******************************************************************
     // * Allocate LDT entry
     // ******************************************************************
+    // XODK reads Prcb->IdleThread->KernelTime during startup. The Xbox
+    // has one processor, so every guest thread sees the same idle thread.
+    // HLE does not account for idle time yet. Leave the counter at zero.
+    static xboxkrnl::KTHREAD idleThread = {};
     {
         uint32 dwSize = sizeof(xboxkrnl::KPCR);
 
@@ -351,6 +355,7 @@ void EmuGenerateFS(Xbe::TLS* pTLS, void* pTLSData)
             NewPcr->NtTib.Self = &NewPcr->NtTib;
             NewPcr->SelfPcr = NewPcr;
             NewPcr->PrcbData.CurrentThread = (xboxkrnl::KTHREAD*)g_pEmuCurrentThread;
+            NewPcr->PrcbData.IdleThread = &idleThread;
             NewPcr->Prcb = &NewPcr->PrcbData;
 
             {
@@ -449,6 +454,7 @@ void EmuGenerateFS(Xbe::TLS* pTLS, void* pTLSData)
         NewPcr->NtTib.Self = &NewPcr->NtTib;
 
         NewPcr->PrcbData.CurrentThread = (xboxkrnl::KTHREAD*)EThread;
+        NewPcr->PrcbData.IdleThread = &idleThread;
 
         NewPcr->Prcb = &NewPcr->PrcbData;
     }
