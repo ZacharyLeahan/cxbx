@@ -328,7 +328,8 @@ extern "C" NTSTATUS NTAPI EmuRtlUpcaseUnicodeToMultiByteN(CHAR* MultiByteString,
 extern "C" CHAR NTAPI EmuRtlUpperChar(CHAR Character);
 extern "C" VOID NTAPI EmuRtlUpperString(xboxkrnl::PSTRING DestinationString, const xboxkrnl::STRING* SourceString);
 extern "C" USHORT NTAPI EmuRtlUshortByteSwap(USHORT Source);
-extern "C" LONG NTAPI EmuRtlVsnprintf(PCHAR Buffer, SIZE_T Count, const char* Format, va_list Args);
+// Ordinal 363 uses caller cleanup even though the va_list parameter is fixed.
+extern "C" LONG __cdecl EmuRtlVsnprintf(PCHAR Buffer, SIZE_T Count, const char* Format, va_list Args);
 extern "C" LONG NTAPI EmuRtlVsprintf(PCHAR Buffer, const char* Format, va_list Args);
 extern "C" ULONG NTAPI EmuRtlWalkFrameChain(PVOID* Callers, ULONG Count, ULONG Flags);
 extern "C" VOID NTAPI EmuRtlZeroMemory(PVOID Destination, SIZE_T Length);

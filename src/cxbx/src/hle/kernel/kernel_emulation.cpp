@@ -1794,7 +1794,8 @@ extern "C" VOID NTAPI EmuRtlZeroMemory(PVOID Destination, SIZE_T Length)
     memset(Destination, 0, Length);
 }
 
-extern "C" LONG NTAPI EmuRtlVsnprintf(PCHAR Buffer, SIZE_T Count, const char* Format, va_list Args)
+// Ordinal 363 uses caller cleanup even though the va_list parameter is fixed.
+extern "C" LONG __cdecl EmuRtlVsnprintf(PCHAR Buffer, SIZE_T Count, const char* Format, va_list Args)
 {
     if(Buffer == NULL || Count == 0 || Format == NULL)
         return -1;
