@@ -9030,11 +9030,19 @@ XBSYSAPI EXPORTNUM(166) xboxkrnl::PVOID NTAPI xboxkrnl::MmAllocateContiguousMemo
             for(ULONG phys = (g_EmuNextContiguousPhysicalAddress + 0xffff) & ~0xffffUL;
                 phys <= EmuXboxPhysicalMemoryBytes - AllocationSize; phys += 0x10000)
             {
-                pRet = VirtualAlloc((void*)(uintptr_t)(0x80000000 | phys), AllocationSize,
-                                    MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                // The launcher reserves the physical window as 16 MiB fences.
+                // Only commit untouched pages inside one of those reservations.
+                void* base = (void*)(uintptr_t)(0x80000000 | phys);
+                MEMORY_BASIC_INFORMATION info = {};
+                if(!VirtualQuery(base, &info, sizeof(info)) || info.State != MEM_RESERVE ||
+                   info.AllocationProtect != PAGE_NOACCESS || info.RegionSize < AllocationSize ||
+                   (ULONG)info.AllocationBase != ((ULONG)base & 0xff000000))
+                    continue;
+                pRet = VirtualAlloc(base, AllocationSize, MEM_COMMIT, PAGE_READWRITE);
                 if(pRet != NULL)
                 {
                     dmaAddress = phys;
+                    printf("EmuKrnl: committed DMA pool at %p (%lu bytes).\n", pRet, AllocationSize);
                     break;
                 }
             }
@@ -9288,7 +9296,9 @@ XBSYSAPI EXPORTNUM(171) VOID NTAPI xboxkrnl::MmFreeContiguousMemory(
     }
 
     EmuUntrackContiguousMemoryAllocation(AllocationAddress);
-    if(EmuIsLowXboxRam(AllocationAddress))
+    if(EmuIsLowXboxRam(AllocationAddress) ||
+       ((ULONG)AllocationAddress >= 0x80000000 && (ULONG)AllocationAddress < 0x84000000 &&
+        getenv("CXBX_DEFAULT_XBE_ON_DISC") != NULL))
     {
         // Deliberately keep the pages committed. Two reasons:
         // - VirtualFree(Base, 0, MEM_DECOMMIT) decommits from Base to the END
