@@ -12788,10 +12788,9 @@ static bool EmuTryEmulateMmioAccess(LPEXCEPTION_POINTERS e)
             }
         }
 
-        // 0x81 /1 = or r/m32, imm32. Network initialization uses this form
-        // for read-modify-write updates to fixed NVNET registers.
-        if(AccessType == 1 && Instruction[0] == 0x81 &&
-           (Instruction[1] & 0x38) == 0x08)
+        // Group 1 OR (/1) and AND (/4) update NVNET and OHCI registers.
+        if(AccessType == 1 && (Instruction[0] == 0x81 || Instruction[0] == 0x83) &&
+           ((Instruction[1] & 0x38) == 0x08 || (Instruction[1] & 0x38) == 0x20))
         {
             ULONG Address = 0;
             ULONG OperandLength = 0;
@@ -12799,38 +12798,18 @@ static bool EmuTryEmulateMmioAccess(LPEXCEPTION_POINTERS e)
             if(EmuDecodeModRmAddress(e->ContextRecord, Instruction, &Address, &OperandLength) &&
                Address == FaultAddress)
             {
-                ULONG Immediate = *(ULONG*)&Instruction[OperandLength];
-                ULONG Value = EmuReadMmio(FaultAddress, 4) | Immediate;
+                const bool Short = Instruction[0] == 0x83;
+                const bool IsAnd = (Instruction[1] & 0x38) == 0x20;
+                ULONG Immediate = Short ? (ULONG)(LONG)(signed char)Instruction[OperandLength]
+                                        : *(ULONG*)&Instruction[OperandLength];
+                ULONG Old = EmuReadMmio(FaultAddress, 4);
+                ULONG Value = IsAnd ? (Old & Immediate) : (Old | Immediate);
                 EmuWriteMmio(FaultAddress, 4, Value);
                 EmuSetTestFlags(e->ContextRecord, Value, 0x80000000);
-                e->ContextRecord->Eip += OperandLength + 4;
+                e->ContextRecord->Eip += OperandLength + (Short ? 1 : 4);
 
-                printf("Emu (0x%lX): Emulated MMIO or 0x%.08lX with 0x%.08lX.\n",
-                       GetCurrentThreadId(), FaultAddress, Immediate);
-                fflush(stdout);
-
-                return true;
-            }
-        }
-
-        // 0x83 /1 = or r/m32, sign-extended imm8.
-        if(AccessType == 1 && Instruction[0] == 0x83 &&
-           (Instruction[1] & 0x38) == 0x08)
-        {
-            ULONG Address = 0;
-            ULONG OperandLength = 0;
-
-            if(EmuDecodeModRmAddress(e->ContextRecord, Instruction, &Address, &OperandLength) &&
-               Address == FaultAddress)
-            {
-                ULONG Immediate = (ULONG)(LONG)(CHAR)Instruction[OperandLength];
-                ULONG Value = EmuReadMmio(FaultAddress, 4) | Immediate;
-                EmuWriteMmio(FaultAddress, 4, Value);
-                EmuSetTestFlags(e->ContextRecord, Value, 0x80000000);
-                e->ContextRecord->Eip += OperandLength + 1;
-
-                printf("Emu (0x%lX): Emulated MMIO or 0x%.08lX with 0x%.08lX.\n",
-                       GetCurrentThreadId(), FaultAddress, Immediate);
+                printf("Emu (0x%lX): Emulated MMIO %s 0x%.08lX with 0x%.08lX.\n",
+                       GetCurrentThreadId(), IsAnd ? "and" : "or", FaultAddress, Immediate);
                 fflush(stdout);
 
                 return true;
