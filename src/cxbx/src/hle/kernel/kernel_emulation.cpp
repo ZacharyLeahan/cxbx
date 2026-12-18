@@ -12824,11 +12824,15 @@ EmuXboxKernelVersion EmuXboxKrnlVersion = {
 static char g_XeImageFileNameBuffer[] = "D:\\xboxkrnl.exe";
 namespace xboxkrnl
 {
-STRING EmuXeImageFileName = {
-    sizeof(g_XeImageFileNameBuffer) - 1,
-    sizeof(g_XeImageFileNameBuffer),
-    g_XeImageFileNameBuffer
-};
+STRING EmuXeImageFileName = []() -> STRING {
+    // XODK derives the D: link target from the device path of the running XBE.
+    // Only opt in when launching a staged default.xbe at the title root.
+    static char discTitle[] = "\\Device\\CdRom0\\default.xbe";
+    if (getenv("CXBX_DEFAULT_XBE_ON_DISC") != NULL)
+        return {sizeof(discTitle) - 1, sizeof(discTitle), discTitle};
+    return {sizeof(g_XeImageFileNameBuffer) - 1, sizeof(g_XeImageFileNameBuffer),
+            g_XeImageFileNameBuffer};
+}();
 }
 
 // ******************************************************************
