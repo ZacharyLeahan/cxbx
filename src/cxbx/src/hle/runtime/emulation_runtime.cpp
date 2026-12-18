@@ -12126,7 +12126,12 @@ static bool EmuTryEmulatePortIo(LPEXCEPTION_POINTERS e)
 // moves EIP to the target offset.
 static bool EmuTryEmulateGdtPatch(LPEXCEPTION_POINTERS e)
 {
+    // An unmapped guest PC (including a null call) has no opcode to decode.
+    // A second fault here obscures the original exception in the debugger.
     if(e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
+       e->ContextRecord->Eip < 0x00010000 ||
+       (e->ExceptionRecord->NumberParameters >= 1 &&
+        e->ExceptionRecord->ExceptionInformation[0] == 8) ||
        e->ContextRecord->Eip >= 0x04000000)
         return false;
 
