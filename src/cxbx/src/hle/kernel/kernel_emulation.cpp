@@ -3846,7 +3846,7 @@ static ULONG EmuQueryAddressProtect(PVOID VirtualAddress)
     return MemoryInfo.Protect;
 }
 
-static void EmuTrackContiguousMemoryAllocation(PVOID Address, ULONG Size)
+static void EmuTrackContiguousMemoryAllocation(PVOID Address, ULONG Size, ULONG DmaAddress = 0)
 {
     if(Address == NULL)
         return;
@@ -3858,8 +3858,10 @@ static void EmuTrackContiguousMemoryAllocation(PVOID Address, ULONG Size)
 
         g_EmuContiguousMemoryAllocations[i].Address = Address;
         g_EmuContiguousMemoryAllocations[i].Size = Size;
-        g_EmuContiguousMemoryAllocations[i].PhysicalAddress = g_EmuNextContiguousPhysicalAddress;
-        g_EmuNextContiguousPhysicalAddress += EmuRoundToPageSize(Size);
+        const ULONG phys = DmaAddress ? DmaAddress : g_EmuNextContiguousPhysicalAddress;
+        g_EmuContiguousMemoryAllocations[i].PhysicalAddress = phys;
+        const ULONG end = phys + EmuRoundToPageSize(Size);
+        if(end > g_EmuNextContiguousPhysicalAddress) g_EmuNextContiguousPhysicalAddress = end;
         return;
     }
 
@@ -9013,11 +9015,34 @@ XBSYSAPI EXPORTNUM(166) xboxkrnl::PVOID NTAPI xboxkrnl::MmAllocateContiguousMemo
 
     const ULONG AllocationSize = EmuRoundToPageSize(NumberOfBytes);
     PVOID pRet = NULL;
+    ULONG dmaAddress = 0;
     if(AllocationSize != 0)
     {
-        pRet = EmuAllocateContiguous(AllocationSize, Alignment);
+        // XODK's OHCI pool converts bus addresses back to pointers by
+        // setting bit 31. Its periodic list compares these pointers directly
+        // with the original allocation, so a second alias cannot work.
+        if(getenv("CXBX_DEFAULT_XBE_ON_DISC") != NULL &&
+           ProtectionType == (PAGE_READWRITE | PAGE_NOCACHE) &&
+           LowestAcceptableAddress == 0 && HighestAcceptableAddress == EmuXboxPhysicalMemoryBytes &&
+           Alignment <= 0x10000 && AllocationSize <= EmuXboxPhysicalMemoryBytes &&
+           g_EmuNextContiguousPhysicalAddress < EmuXboxPhysicalMemoryBytes)
+        {
+            for(ULONG phys = (g_EmuNextContiguousPhysicalAddress + 0xffff) & ~0xffffUL;
+                phys <= EmuXboxPhysicalMemoryBytes - AllocationSize; phys += 0x10000)
+            {
+                pRet = VirtualAlloc((void*)(uintptr_t)(0x80000000 | phys), AllocationSize,
+                                    MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                if(pRet != NULL)
+                {
+                    dmaAddress = phys;
+                    break;
+                }
+            }
+        }
+        if(pRet == NULL)
+            pRet = EmuAllocateContiguous(AllocationSize, Alignment);
     }
-    EmuTrackContiguousMemoryAllocation(pRet, AllocationSize);
+    EmuTrackContiguousMemoryAllocation(pRet, AllocationSize, dmaAddress);
 
     // Large contiguous blocks are display/render surfaces (D3D8 front/back
     // buffers). The framebuffer-sized one (~640x480xbpp) is where the frame
