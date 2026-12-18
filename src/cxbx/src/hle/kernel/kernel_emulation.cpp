@@ -174,7 +174,14 @@ extern thread_local ULONG g_EmuUserApcDepth;
 // Keep each logical count change and its host transition atomic.
 static std::mutex g_EmuThreadSuspendCountsMutex;
 static std::map<DWORD, EmuThreadSuspendState> g_EmuThreadSuspendCounts;
-static std::map<std::string, std::string> g_EmuSymbolicLinks;
+static auto g_EmuSymbolicLinks = [] {
+    std::map<std::string, std::string> links;
+    if(getenv("CXBX_DEFAULT_XBE_ON_DISC") != NULL)
+        links["\\??\\D:"] = "\\Device\\CdRom0";
+    return links;
+}();
+static std::mutex g_LinkHandleMutex;
+static std::map<HANDLE, std::string> g_LinkTargets;
 static std::map<PVOID, BYTE*> g_EmuObjectAllocations;
 static std::map<PVOID, HANDLE> g_EmuObjectHandles;
 static std::map<PVOID, std::string> g_EmuObjectNames;
@@ -7978,6 +7985,7 @@ XBSYSAPI EXPORTNUM(67) NTSTATUS xboxkrnl::IoCreateSymbolicLink(
     }
     else
     {
+        const std::lock_guard<std::mutex> lock(g_LinkHandleMutex);
         if(TargetName.size() > 1 && TargetName[TargetName.size() - 1] == '\\')
             TargetName.erase(TargetName.size() - 1);
 
@@ -8056,6 +8064,7 @@ XBSYSAPI EXPORTNUM(69) NTSTATUS xboxkrnl::IoDeleteSymbolicLink(
     }
     else
     {
+        const std::lock_guard<std::mutex> lock(g_LinkHandleMutex);
         std::map<std::string, std::string>::iterator Entry = g_EmuSymbolicLinks.find(LinkName);
 
         if(Entry == g_EmuSymbolicLinks.end())
@@ -9959,6 +9968,10 @@ XBSYSAPI EXPORTNUM(187) NTSTATUS NTAPI xboxkrnl::NtClose(
     IN HANDLE Handle)
 {
     EmuSwapFS(); // Win2k/XP FS
+    {
+        const std::lock_guard<std::mutex> lock(g_LinkHandleMutex);
+        g_LinkTargets.erase(Handle);
+    }
 
 // ******************************************************************
 // * debug trace
@@ -11437,17 +11450,40 @@ extern "C" NTSTATUS NTAPI EmuNtQuerySymbolicLinkObject(
 {
     EmuSwapFS(); // Win2k/XP FS
 
-    if(ReturnedLength != NULL)
-        *ReturnedLength = 0;
-    if(LinkTarget != NULL && LinkTarget->Buffer != NULL && LinkTarget->MaximumLength != 0)
-        LinkTarget->Buffer[0] = '\0';
+    NTSTATUS status = STATUS_SUCCESS;
+    {
+        const std::lock_guard<std::mutex> lock(g_LinkHandleMutex);
+        auto entry = g_LinkTargets.find(LinkHandle);
+        if(entry != g_LinkTargets.end())
+        {
+            const std::string& value = entry->second;
+            if(ReturnedLength) *ReturnedLength = (ULONG)value.size();
+            if(!LinkTarget || !LinkTarget->Buffer)
+                status = EmuStatusInvalidParameter;
+            else if(LinkTarget->MaximumLength < value.size())
+                status = 0xC0000023;
+            else
+            {
+                memcpy(LinkTarget->Buffer, value.data(), value.size());
+                LinkTarget->Length = (USHORT)value.size();
+                if(value.size() < LinkTarget->MaximumLength)
+                    LinkTarget->Buffer[value.size()] = '\0';
+            }
+        }
+        else
+        {
+            if(ReturnedLength) *ReturnedLength = 0;
+            if(LinkTarget && LinkTarget->Buffer && LinkTarget->MaximumLength)
+                LinkTarget->Buffer[0] = '\0';
+        }
+    }
 
     printf("EmuKrnl (0x%lX): NtQuerySymbolicLinkObject handle=%p target=%p.\n",
            GetCurrentThreadId(), LinkHandle, LinkTarget);
 
     EmuSwapFS(); // Xbox FS
 
-    return STATUS_SUCCESS;
+    return status;
 }
 
 extern "C" NTSTATUS NTAPI EmuNtQueryTimer(
@@ -11772,6 +11808,26 @@ extern "C" NTSTATUS NTAPI EmuNtOpenSymbolicLinkObject(
         return 0xC000000D;
     }
 
+    std::string target;
+    if(getenv("CXBX_DEFAULT_XBE_ON_DISC") != NULL)
+    {
+        std::string name;
+        if(EmuObjectAttributesName(ObjectAttributes, &name) && name.size() == 6 &&
+           name.compare(0, 4, "\\??\\") == 0 && name[5] == ':')
+        {
+            if(name[4] >= 'a' && name[4] <= 'z') name[4] -= 'a' - 'A';
+            {
+                const std::lock_guard<std::mutex> lock(g_LinkHandleMutex);
+                auto it = g_EmuSymbolicLinks.find(name);
+                if(it != g_EmuSymbolicLinks.end()) target = it->second;
+            }
+            if(target.empty())
+            {
+                EmuSwapFS();
+                return STATUS_OBJECT_NAME_NOT_FOUND;
+            }
+        }
+    }
     *LinkHandle = CreateEventA(NULL, TRUE, FALSE, NULL);
     if(*LinkHandle == NULL)
     {
@@ -11779,6 +11835,11 @@ extern "C" NTSTATUS NTAPI EmuNtOpenSymbolicLinkObject(
         return 0xC000009A;
     }
 
+    if(!target.empty())
+    {
+        const std::lock_guard<std::mutex> lock(g_LinkHandleMutex);
+        g_LinkTargets[*LinkHandle] = target;
+    }
     EmuSwapFS(); // Xbox FS
 
     return STATUS_SUCCESS;
