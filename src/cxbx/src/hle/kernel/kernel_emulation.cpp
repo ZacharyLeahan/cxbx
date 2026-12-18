@@ -11262,9 +11262,30 @@ XBSYSAPI EXPORTNUM(210) NTSTATUS NTAPI xboxkrnl::NtQueryFullAttributesFile(
     }
 #endif
 
-    char* szBuffer = ObjectAttributes->ObjectName->Buffer;
-
-    wchar_t wszObjectName[160];
+    // Existence checks must see files under the same virtual roots as
+    // NtCreateFile. Passing E:\... straight to ntdll misses fresh settings.
+    std::string path;
+    if(!EmuObjectAttributesName(ObjectAttributes, &path))
+    {
+        EmuSwapFS();
+        return EmuStatusObjectNameInvalid;
+    }
+    HANDLE root = ObjectAttributes->RootDirectory;
+    const size_t prefix = path.compare(0, 4, "\\??\\") == 0 ? 4 : 0;
+    if(path.size() >= prefix + 3 && path[prefix + 1] == ':' && path[prefix + 2] == '\\')
+    {
+        switch(path[prefix])
+        {
+            case 'T': case 't': root = g_hTDrive; break;
+            case 'U': case 'u': root = g_hUDrive; break;
+            case 'X': case 'x': root = g_hXDrive; break;
+            case 'Y': case 'y': root = g_hYDrive; break;
+            case 'Z': case 'z': root = g_hZDrive; break;
+            default: root = g_hCurDir; break;
+        }
+        path.erase(0, prefix + 3);
+    }
+    wchar_t wszObjectName[MAX_PATH];
 
     NtDll::UNICODE_STRING NtUnicodeString;
     NtDll::OBJECT_ATTRIBUTES NtObjAttr;
@@ -11273,11 +11294,15 @@ XBSYSAPI EXPORTNUM(210) NTSTATUS NTAPI xboxkrnl::NtQueryFullAttributesFile(
     // * Initialize Object Attributes
     // ******************************************************************
     {
-        mbstowcs(wszObjectName, szBuffer, 160);
+        if(!MultiByteToWideChar(CP_ACP, 0, path.c_str(), -1, wszObjectName, MAX_PATH))
+        {
+            EmuSwapFS();
+            return EmuStatusObjectNameInvalid;
+        }
 
         NtDll::RtlInitUnicodeString(&NtUnicodeString, wszObjectName);
 
-        InitializeObjectAttributes(&NtObjAttr, &NtUnicodeString, ObjectAttributes->Attributes, ObjectAttributes->RootDirectory, NULL);
+        InitializeObjectAttributes(&NtObjAttr, &NtUnicodeString, ObjectAttributes->Attributes, root, NULL);
     }
 
     NTSTATUS ret = NtDll::NtQueryFullAttributesFile(&NtObjAttr, Attributes);
