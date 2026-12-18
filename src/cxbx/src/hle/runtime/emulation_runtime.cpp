@@ -12287,9 +12287,10 @@ static bool EmuTryEmulateMmioAccess(LPEXCEPTION_POINTERS e)
             return true;
         }
 
-        // MOV and AND r32, r/m32. OHCI masks the root hub descriptor
-        // directly from the device into a register (opcode 23).
-        if(AccessType == 0 && (Instruction[0] == 0x8B || Instruction[0] == 0x23))
+        // OHCI masks the root hub descriptor (AND). XODK compares
+        // framebuffer and graphics tile registers with XOR.
+        if(AccessType == 0 && (Instruction[0] == 0x8B || Instruction[0] == 0x23 ||
+                               Instruction[0] == 0x33))
         {
             ULONG Address = 0;
             ULONG OperandLength = 0;
@@ -12299,9 +12300,10 @@ static bool EmuTryEmulateMmioAccess(LPEXCEPTION_POINTERS e)
             {
                 ULONG Value = EmuReadMmio(FaultAddress, 4);
                 const ULONG Reg = (Instruction[1] >> 3) & 0x07;
-                if(Instruction[0] == 0x23)
+                if(Instruction[0] != 0x8B)
                 {
-                    Value &= EmuContextRegister(e->ContextRecord, Reg);
+                    const ULONG Left = EmuContextRegister(e->ContextRecord, Reg);
+                    Value = Instruction[0] == 0x23 ? (Left & Value) : (Left ^ Value);
                     EmuSetTestFlags(e->ContextRecord, Value, 0x80000000);
                 }
                 EmuSetContextRegister(e->ContextRecord, Reg, Value);
