@@ -93,6 +93,8 @@ struct EmuFsSwapState
 };
 extern bool g_bEmuFSContentSwap;
 extern thread_local EmuFsSwapState g_EmuFsSwap;
+// False when the title never reads KPCR.Irql, so fs:[0x24] keeps the host thread id.
+extern bool g_bEmuKpcrIrqlUsed;
 
 // Returns the role the shared slots ACTUALLY hold right now, decided by content:
 // fs:[0x1C] is SelfPcr (a unique heap pointer) in the Xbox role and the TEB's
@@ -154,7 +156,9 @@ static inline void EmuFsSwapExchange()
     // rendering). The kernel HLE models IRQL in g_EmuCurrentIrql, never in
     // this byte, so flattening it at the role boundary cannot break
     // Raise/Lower semantics.
-    if(!Actual)
+    // A title that never reads the byte keeps the host thread id instead, so a
+    // host lock that sleeps in the guest role is still woken by the right id.
+    if(!Actual && g_bEmuKpcrIrqlUsed)
         s2 &= 0xFFFFFF00;
     __asm
         {

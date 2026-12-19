@@ -1,3 +1,16 @@
+host_mmio_instruction_test = executable(
+  'host_mmio_instruction_test',
+  'mmio_instruction.cpp',
+  include_directories : cxbx_public_inc,
+  install : false,
+)
+if build_host_asan
+  test('host-mmio-instruction', host_mmio_instruction_test,
+    env : cxbx_host_asan_test_env, suite : 'sanitizer')
+else
+  test('host-mmio-instruction', host_mmio_instruction_test)
+endif
+
 host_interrupt_dispatch_test = executable(
   'host_irq_contract_test',
   'interrupt_dispatch.cpp',

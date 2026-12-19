@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace cxbx::interrupt
@@ -44,5 +45,50 @@ void Dispatch(std::uint8_t& currentIrql, std::uint8_t serviceIrql,
     if(previousIrql < DispatchLevel)
         drain();
 }
+
+// Calls deferred by raised IRQL or an active DPC, in insertion order. Several
+// interrupt sources share it, so one pending call must never replace another.
+// The caller serializes access.
+template <typename Dpc, std::size_t Capacity>
+class DpcQueue
+{
+public:
+    [[nodiscard]] bool Push(Dpc* dpc) noexcept
+    {
+        if(m_count == Capacity)
+            return false;
+        m_items[(m_head + m_count++) % Capacity] = dpc;
+        return true;
+    }
+
+    [[nodiscard]] Dpc* Pop() noexcept
+    {
+        if(m_count == 0)
+            return nullptr;
+        Dpc* dpc = m_items[m_head];
+        m_head = (m_head + 1) % Capacity;
+        --m_count;
+        return dpc;
+    }
+
+    bool Remove(const Dpc* dpc) noexcept
+    {
+        std::size_t kept = 0;
+        for(std::size_t i = 0; i < m_count; ++i)
+        {
+            Dpc* item = m_items[(m_head + i) % Capacity];
+            if(item != dpc)
+                m_items[(m_head + kept++) % Capacity] = item;
+        }
+        const bool removed = kept != m_count;
+        m_count = kept;
+        return removed;
+    }
+
+private:
+    Dpc* m_items[Capacity]{};
+    std::size_t m_head = 0;
+    std::size_t m_count = 0;
+};
 
 } // namespace cxbx::interrupt

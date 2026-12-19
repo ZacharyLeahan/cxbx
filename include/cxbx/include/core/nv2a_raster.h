@@ -386,6 +386,34 @@ inline constexpr int SelectRegisterCombinerOutput(
     return result;
 }
 
+// True when a combiner stage reads and writes only what the software rasterizer
+// models: factors, diffuse, textures and R0, without dot products or muxing.
+inline constexpr bool CanRunRegisterCombinerStage(
+    std::uint32_t input, std::uint32_t output) noexcept
+{
+    if((output & 0x7000u) != 0)
+    {
+        return false;
+    }
+    for(int shift = 0; shift < 12; shift += 4)
+    {
+        const std::uint32_t destination = (output >> shift) & 0x0Fu;
+        if(destination != 0 && destination != 0x0Cu)
+        {
+            return false;
+        }
+    }
+    for(int shift = 0; shift < 32; shift += 8)
+    {
+        const std::uint32_t source = (input >> shift) & 0x0Fu;
+        if(source == 0x03u || (source > 0x04u && source < 0x08u) || source > 0x0Cu)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 struct FinalCombinerRegisters
 {
     std::uint32_t constant0 = 0;

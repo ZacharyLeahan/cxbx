@@ -29,3 +29,30 @@ python -B tools/kodi/symbolize.py "$out\hdd\E\Apps\KodiOmega\default.xbe" C:\pri
 ```
 
 The resolver checks PE code bytes against the XBE and looks for the entry point in the map. Results are nearest symbols. Confirm the map comes from the same link and verify suspected callers against disassembly.
+
+## Run Home with a controller and debug it
+
+session.py turns on the settings Kodi needs (software NV2A raster, emulated OHCI controller with interrupts, calibrated clock), plays a controller script, saves about one frame a second and watches for a stall. It needs psutil.
+
+```powershell
+$symbols = 'C:\private\xbmc', 'C:\private\matching.map'
+python -B tools/kodi/session.py $zip $sha C:\private\browse-001 --run $exe --symbols @symbols --input tools/kodi/browse.txt --seconds 125
+```
+
+Exit 0 means frames kept arriving until the deadline without a fault, 1 an exception, early exit or no frame, 3 a stall. Look at the frames in tmp as well. browse.txt visits Photos and the movie folder chooser three times. Each entry is milliseconds@0xBUTTONS[,A,B,...] and entries need semicolons.
+
+A stall saves two snapshots two seconds apart. Each thread has its registers, guest return candidates (possible_returns) and, with --symbolizer llvm-symbolizer.exe, Cxbx functions from the PDB (host_returns). A thread whose registers match in both files is blocked. EDI often holds the address of a contended Windows lock: edi_lock shows 0x0 when the lock is free, so a thread still parked on it lost its wakeup.
+
+### GDB breakpoints and watchpoints
+
+Guest code runs natively at its linked addresses, so an ordinary GDB can debug it. Install the MinGW GDB (`mingw-w64-x86_64-gdb` in MSYS2), start a session with `--stall 0`, and attach to the guest pid it prints.
+
+```powershell
+gdb -nx -p 1234 -x tools/kodi/attach.gdb
+```
+
+Then `xbreak 0x2e9870`, `continue`, `xregs`, `bt`, `stepi`, `xwatch 0x159e738` and `detach`. Find addresses in the map and name them with symbolize.py. There are four hardware slots in total. A watchpoint stops just after the instruction that changed the value, on whichever guest thread did it. Use hardware breakpoints, because software ones rewrite guest code. Kodi pauses while GDB holds it and continues after detach.
+
+Threads run in parallel here. The real console has one CPU, so a race seen only in Cxbx may not exist there, and the reverse. The guest ISR and DPC threads do not exclude other guest threads that raised IRQL.
+
+Cxbx mounts every drive letter it knows, so Kodi's folder chooser lists more drives than a console does. Screens otherwise match the other two emulators closely, including the +16 video-range offset that Kodi applies in its second register combiner stage.

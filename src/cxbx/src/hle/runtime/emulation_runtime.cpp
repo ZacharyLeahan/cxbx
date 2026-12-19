@@ -43,6 +43,7 @@ namespace xboxkrnl
 };
 
 #include "emulation_runtime.h"
+#include "fs_content_swap_policy.h"
 #include "fs_emulation.h"
 #include "nv2a_logging.h"
 #include "core/d3d_push_buffer.h"
@@ -51,6 +52,7 @@ namespace xboxkrnl
 #include "core/nvnet.h"
 #include "core/trace.h"
 #include "core/interrupt_dispatch.h"
+#include "core/mmio_instruction.h"
 #include "hw/nv2a_device_state.h"
 #include "hw/nv2a_pfifo.h"
 #include "hw/nv2a_pgraph_combiner_state.h"
@@ -146,6 +148,24 @@ static bool EmuIsReadableRange(ULONG Address, ULONG Bytes);
 // Optional D3D wrapper entry trace (d3d8_emulation.cpp); NULL when the trace is off.
 extern "C" const char* EmuGetLastD3DCall(void);
 static void EmuInstallAutoBootLaunchData(Xbe::Header* pXbeHeader);
+
+static bool EmuTitleReadsKpcrIrql(const Xbe::Header* pXbeHeader)
+{
+    const ULONG End = pXbeHeader->dwBaseAddr + pXbeHeader->dwSizeofImage;
+    for(ULONG Address = pXbeHeader->dwBaseAddr; Address < End;)
+    {
+        MEMORY_BASIC_INFORMATION Region;
+        if(VirtualQuery((PVOID)Address, &Region, sizeof(Region)) == 0)
+            return true;
+        const ULONG RegionEnd = (ULONG)Region.BaseAddress + (ULONG)Region.RegionSize;
+        const ULONG Stop = RegionEnd < End ? RegionEnd : End;
+        if(Region.State == MEM_COMMIT && (Region.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0 &&
+           EmuCodeReadsKpcrIrql((const unsigned char*)Address, Stop - Address))
+            return true;
+        Address = Stop;
+    }
+    return false;
+}
 static void EmuInstallFakeKernelImage();
 static void EmuXRefFailure();
 static int ExitException(LPEXCEPTION_POINTERS e);
@@ -7843,6 +7863,11 @@ struct EmuNv2aRasterTarget
     ULONG CombinerColorOcw, CombinerAlphaOcw;
     ULONG CombinerFactor0, CombinerFactor1;
     ULONG CombinerMode;
+    // Stages after the first, with factors already resolved. Zero when the
+    // program has one stage or uses registers this rasterizer does not model.
+    ULONG LaterStageCount;
+    cxbx::nv2a::PgraphCombinerStageState
+        LaterStages[cxbx::nv2a::PgraphCombinerStageCount - 1];
     ULONG FinalCombinerCw0, FinalCombinerCw1;
     bool FinalCombiner;
     bool StencilTest;
@@ -8060,6 +8085,62 @@ static ULONG EmuNv2aRunStage0Combiner(const EmuNv2aRasterTarget* Target,
     return (static_cast<ULONG>(A) << 24) | (R0 & 0x00FFFFFFu);
 }
 
+static ULONG EmuNv2aRunLaterCombiners(const EmuNv2aRasterTarget* Target,
+                                      ULONG Diffuse, const ULONG* Textures, ULONG R0)
+{
+    for(ULONG i = 0; i < Target->LaterStageCount; ++i)
+    {
+        const auto& Stage = Target->LaterStages[i];
+        ULONG Next = 0;
+        for(int Component = 0; Component < 4; ++Component)
+        {
+            const bool Alpha = Component == 3;
+            const int Value = EmuNv2aRunCombinerChannel(
+                Alpha ? Stage.alphaIcw : Stage.colorIcw,
+                Alpha ? Stage.alphaOcw : Stage.colorOcw, Component, Alpha,
+                Diffuse, Textures, Stage.factor0, Stage.factor1, R0);
+            Next |= static_cast<ULONG>(Value) << (Alpha ? 24 : 16 - Component * 8);
+        }
+        R0 = Next;
+    }
+    return R0;
+}
+
+static void EmuNv2aLoadLaterCombiners(EmuNv2aRasterTarget* Target)
+{
+    const auto& State = g_EmuNv2aCombinerState;
+    const ULONG Count = State.control & 0xFFu;
+    Target->LaterStageCount = 0;
+    if(Count < 2 || Count > cxbx::nv2a::PgraphCombinerStageCount)
+    {
+        return;
+    }
+    for(ULONG i = 0; i < Count; ++i)
+    {
+        auto Stage = State.stages[i];
+        if(!cxbx::nv2a::CanRunRegisterCombinerStage(Stage.colorIcw, Stage.colorOcw) ||
+           !cxbx::nv2a::CanRunRegisterCombinerStage(Stage.alphaIcw, Stage.alphaOcw))
+        {
+            return;
+        }
+        if(i == 0)
+        {
+            continue;
+        }
+        // Without the per-stage flags every stage shares the first factors.
+        if((State.control & 0x0000F000u) == 0)
+        {
+            Stage.factor0 = State.stages[0].factor0;
+        }
+        if((State.control & 0xFFFF0000u) == 0)
+        {
+            Stage.factor1 = State.stages[0].factor1;
+        }
+        Target->LaterStages[i - 1] = Stage;
+    }
+    Target->LaterStageCount = Count - 1;
+}
+
 static ULONG EmuNv2aClassifyStage0Combiner(const EmuNv2aRasterTarget* Target)
 {
     if((Target->CombinerControl & 0xFFu) != 1u ||
@@ -8190,6 +8271,7 @@ static void EmuNv2aShadePixel(const EmuNv2aRasterTarget* Target, int X, int Y,
         g_EmuNv2aPixelStats.TexelOpaque++;
     }
     ULONG Color = EmuNv2aRunStage0Combiner(Target, Diffuse, Textures);
+    Color = EmuNv2aRunLaterCombiners(Target, Diffuse, Textures, Color);
     if(Target->FinalCombiner)
     {
         cxbx::nv2a::FinalCombinerRegisters Registers = {};
@@ -10249,6 +10331,7 @@ static void EmuNv2aRasterizeDrawArrays(
     Target.CombinerFactor0 = Stage0Combiner.factor0;
     Target.CombinerFactor1 = Stage0Combiner.factor1;
     Target.CombinerMode = EmuNv2aClassifyStage0Combiner(&Target);
+    EmuNv2aLoadLaterCombiners(&Target);
     Target.FinalCombinerCw0 = g_EmuNv2aCombinerState.finalCombinerCw0;
     Target.FinalCombinerCw1 = g_EmuNv2aCombinerState.finalCombinerCw1;
     Target.FinalCombiner = cxbx::nv2a::IsPgraphFinalCombinerComplete(
@@ -10525,6 +10608,7 @@ static void EmuNv2aRasterizeDrawArrays(
                         VV[0][VertexIndex], Target.Sampler[0]->Height);
             }
             Target.CombinerMode = EmuNv2aCombinerTexture;
+            Target.LaterStageCount = 0;
             Target.FinalCombiner = false;
 
             static ULONG DisplayFilterLogCount = 0;
@@ -10611,6 +10695,7 @@ static void EmuNv2aRasterizeDrawArrays(
             if(SamplerReady[0])
             {
                 Target.CombinerMode = EmuNv2aCombinerModulate;
+                Target.LaterStageCount = 0;
                 Target.FinalCombiner = false;
 
                 static ULONG PalettedTextLogCount = 0;
@@ -12963,6 +13048,30 @@ static bool EmuTryEmulateMmioAccess(LPEXCEPTION_POINTERS e)
             fflush(stdout);
 
             return true;
+        }
+
+        // General single-operand decoder for the shapes not matched above.
+        {
+            CONTEXT* C = e->ContextRecord;
+            cxbx::mmio::Cpu Cpu{{C->Eax, C->Ecx, C->Edx, C->Ebx, C->Esp, C->Ebp, C->Esi, C->Edi},
+                                C->EFlags, C->Eip};
+            if(cxbx::mmio::Execute(Cpu, Instruction, FaultAddress,
+                   [](ULONG Address, ULONG Size) { return EmuReadMmio(Address, Size); },
+                   [](ULONG Address, ULONG Size, ULONG Value) { EmuWriteMmio(Address, Size, Value); },
+                   [](ULONG Address, ULONG Value) { *reinterpret_cast<ULONG*>(Address) = Value; }))
+            {
+                C->Eax = Cpu.reg[0];
+                C->Ecx = Cpu.reg[1];
+                C->Edx = Cpu.reg[2];
+                C->Ebx = Cpu.reg[3];
+                C->Esp = Cpu.reg[4];
+                C->Ebp = Cpu.reg[5];
+                C->Esi = Cpu.reg[6];
+                C->Edi = Cpu.reg[7];
+                C->EFlags = Cpu.eflags;
+                C->Eip = Cpu.eip;
+                return true;
+            }
         }
 
         // Nothing above decoded this access. An unemulated MMIO instruction is
@@ -15832,6 +15941,9 @@ extern "C" CXBXKRNL_API void NTAPI EmuInit(
 
         printf("Emu (0x%X): Generating initial FS state.\n", GetCurrentThreadId());
 
+        g_bEmuKpcrIrqlUsed = EmuTitleReadsKpcrIrql(pXbeHeader);
+        printf("Emu (0x%lX): title %s KPCR.Irql.\n", GetCurrentThreadId(),
+               g_bEmuKpcrIrqlUsed ? "reads" : "does not read");
         EmuGenerateFS(pTLS, pTLSData);
 
         printf("Emu (0x%X): FS emulation initialized.\n", GetCurrentThreadId());

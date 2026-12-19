@@ -61,6 +61,7 @@ namespace xboxkrnl
 uint32 EmuAutoSleepRate = -1;
 bool g_bEmuFSUnavailable = false;
 bool g_bEmuFSContentSwap = true;
+bool g_bEmuKpcrIrqlUsed = true;
 thread_local EmuFsSwapState g_EmuFsSwap = {};
 
 static thread_local xboxkrnl::ETHREAD* g_pEmuCurrentThread = NULL;
@@ -393,7 +394,7 @@ void EmuGenerateFS(Xbe::TLS* pTLS, void* pTLSData)
                     g_EmuFsSwap.Host[4] = h4; // the real StackBase
                     g_EmuFsSwap.Xbox[0] = (unsigned long)SelfPcr;
                     g_EmuFsSwap.Xbox[1] = (unsigned long)Prcb;
-                    g_EmuFsSwap.Xbox[2] = h2 & 0xFFFFFF00; // KPCR.Irql byte = PASSIVE (0)
+                    g_EmuFsSwap.Xbox[2] = g_bEmuKpcrIrqlUsed ? (h2 & 0xFFFFFF00) : h2; // KPCR.Irql byte = PASSIVE (0)
                     g_EmuFsSwap.Xbox[3] = (unsigned long)CurThread;
                     g_EmuFsSwap.Xbox[4] = (unsigned long)pNewTLS; // guest TLS pointer
                     g_EmuFsSwap.IsXbox = false;
@@ -409,6 +410,10 @@ void EmuGenerateFS(Xbe::TLS* pTLS, void* pTLSData)
                         mov fs:[0x20], eax
                         mov eax, CurThread
                         mov fs:[0x28], eax
+                        }
+                    if(g_bEmuKpcrIrqlUsed)
+                        __asm
+                        {
                                                                                                                    // KPCR.Irql (byte at 0x24). XDK/XAPI code reads it as the
                                                                                                                    // current IRQL and bug-checks when it looks >= DISPATCH_LEVEL;
                                                                                                                    // the raw TEB has the thread-id low byte there. Force PASSIVE

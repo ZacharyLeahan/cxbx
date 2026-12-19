@@ -86,6 +86,14 @@ int main()
         released = nullptr;
     }, [] {});
     check(released == nullptr, "completion does not touch released DPC storage");
+
+    GuestDpc a, b, c;
+    DpcQueue<GuestDpc, 2> queue;
+    check(queue.Push(&a) && queue.Push(&b) && !queue.Push(&c),
+          "second interrupt source does not replace the first");
+    check(queue.Pop() == &a && queue.Push(&c), "queue preserves order across wrap");
+    check(queue.Remove(&b) && !queue.Remove(&b) && queue.Pop() == &c && queue.Pop() == nullptr,
+          "removal keeps the other calls");
     std::printf("interrupt dispatch: %u failures\n", failures);
     return failures ? 1 : 0;
 }

@@ -2,6 +2,7 @@
 import ctypes as c
 from pathlib import Path
 import struct
+import subprocess
 import psutil
 from symbolize import resolve, symbols
 
@@ -11,6 +12,41 @@ def read(handle, address, length):
     if c.windll.kernel32.ReadProcessMemory(handle, c.c_void_p(address), data, length, None):
         return data.raw
     return b''
+
+
+def read_stack(handle, esp, limit=16384):
+    """Read up to limit bytes, stopping at the end of the committed stack."""
+    data = b''
+    while len(data) < limit:
+        size = min(4096-((esp+len(data)) & 4095), limit-len(data))
+        part = read(handle, esp+len(data), size)
+        if not part:
+            break
+        data += part
+    return data[:len(data) & ~3]
+
+
+def host_names(child, addresses, symbolizer):
+    """Name Cxbx.dll return addresses using its PDB. Offsets only without LLVM."""
+    base, path = None, None
+    for mapping in child.memory_maps(grouped=False):
+        if Path(mapping.path).name.lower() == 'cxbx.dll':
+            start = int(mapping.addr, 16)
+            if base is None or start < base:
+                base, path = start, mapping.path
+    if base is None:
+        return {}
+    ours = sorted(a for a in addresses if 0 <= a-base < 0x4000000)
+    names = {a: f'Cxbx.dll+0x{a-base:x}' for a in ours}
+    if symbolizer and ours:
+        text = subprocess.run([symbolizer, '--relative-address', '--no-inlines', '--basenames',
+                               '--output-style=GNU', '-f', '-C', f'--obj={path}'],
+                              input='\n'.join(hex(a-base-1) for a in ours)+'\n',
+                              capture_output=True, text=True).stdout.splitlines()
+        for a, function, line in zip(ours, text[::2], text[1::2]):
+            if function != '??':
+                names[a] = f'{function} {line}'
+    return names
 
 
 def thread_state(thread_id):
@@ -55,7 +91,7 @@ def gpu(handle, child):
     return values
 
 
-def capture(proc, index):
+def capture(proc, index, symbolizer=None):
     child, = psutil.Process(proc.pid).children()
     k = c.windll.kernel32
     handle = k.OpenProcess(0x410, False, child.pid)
@@ -68,16 +104,31 @@ def capture(proc, index):
             if not regs:
                 continue
             regs['symbol'] = resolve(index, int(regs['eip'], 16))
-            stack = read(handle, int(regs['esp'],16), 1024)
-            candidates = []
-            for value, in struct.iter_unpack('<I', stack):
-                if index[1][0] <= value < index[0]:
-                    code = read(handle, value-6, 6)
-                    if len(code) == 6 and (code[1]==232 or code[:2]==b'\xff\x15' or code[4]==255):
+            esp = int(regs['esp'], 16)
+            candidates, host = [], []
+            for position, (value,) in enumerate(struct.iter_unpack('<I', read_stack(handle, esp))):
+                guest = index[1][0] <= value < index[0]
+                if not guest and not 0x10000000 <= value < 0x14000000:
+                    continue
+                code = read(handle, value-6, 6)
+                if len(code) == 6 and (code[1]==232 or code[:2]==b'\xff\x15' or code[4]==255):
+                    if guest:
                         candidates.append([hex(value), resolve(index, value)])
+                    else:
+                        host.append(value)
+            # A thread parked on an SRW lock keeps the lock address in EDI. Show the
+            # lock word and the first wait block, which tells held from lost wakeup.
+            lock = read(handle, int(regs['edi'], 16), 4)
+            if len(lock) == 4:
+                word, = struct.unpack('<I', lock)
+                block = read(handle, word & ~15, 32) if word & 2 else b''
+                regs['edi_lock'] = [hex(word)]+[hex(x) for x, in struct.iter_unpack('<I', block)]
+            regs['host_returns'] = host[:16]
             regs['possible_returns'] = candidates[:12]
             states[hex(thread.id)] = regs
+        names = host_names(child, {a for r in states.values() for a in r['host_returns']}, symbolizer)
+        for regs in states.values():
+            regs['host_returns'] = [names.get(a) for a in regs['host_returns'] if a in names]
         return dict(threads=states, gpu=gpu(handle, child))
     finally:
         k.CloseHandle(handle)
-

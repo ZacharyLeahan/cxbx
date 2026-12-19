@@ -4792,6 +4792,51 @@ extern "C" ULONG NTAPI EmuHalWriteSMBusValueCompat(ULONG Value)
     return STATUS_SUCCESS;
 }
 
+// Northbridge PLL ratio, (multiplier << 8) | divisor of a 16.67 MHz crystal.
+// XODK computes its RDTSC frequency as 5.5 times this bus clock. Guest RDTSC
+// runs natively here, so the retail 8/1 makes guest time run several times too
+// fast. CXBX_CALIBRATE_CLOCK=1 advertises the ratio closest to the host TSC.
+static ULONG EmuNorthbridgePll()
+{
+    constexpr ULONG Retail = (8u << 8) | 1u;
+    if(getenv("CXBX_CALIBRATE_CLOCK") == NULL)
+        return Retail;
+
+    LARGE_INTEGER Frequency, Start, End;
+    QueryPerformanceFrequency(&Frequency);
+    QueryPerformanceCounter(&Start);
+    const unsigned __int64 Before = __rdtsc();
+    Sleep(100);
+    const unsigned __int64 After = __rdtsc();
+    QueryPerformanceCounter(&End);
+    const double Seconds = double(End.QuadPart - Start.QuadPart) / double(Frequency.QuadPart);
+    if(Seconds <= 0 || After <= Before)
+        return Retail;
+
+    const double Hz = double(After - Before) / Seconds;
+    constexpr double Unit = 16666666.666 * 5.5;
+    ULONG Best = Retail;
+    double Error = Hz;
+    for(ULONG Divisor = 1; Divisor <= 255; ++Divisor)
+    {
+        const double Exact = Hz * Divisor / Unit + 0.5;
+        if(Exact < 1 || Exact >= 256)
+            continue;
+        const ULONG Multiplier = ULONG(Exact);
+        const double Delta = Unit * Multiplier / Divisor - Hz;
+        const double Distance = Delta < 0 ? -Delta : Delta;
+        if(Distance < Error)
+        {
+            Error = Distance;
+            Best = (Multiplier << 8) | Divisor;
+        }
+    }
+    printf("EmuKrnl: clock measured=%.0f advertised=%.0f pll=%lu\n",
+           Hz, Unit * (Best >> 8) / (Best & 255), Best);
+    fflush(stdout);
+    return Best;
+}
+
 // ******************************************************************
 // * 0x002E - HalReadWritePCISpace
 // ******************************************************************
@@ -4806,7 +4851,14 @@ XBSYSAPI EXPORTNUM(46) VOID NTAPI xboxkrnl::HalReadWritePCISpace(
     EmuSwapFS(); // Win2k/XP FS
 
     if(!WritePCISpace && Buffer != 0 && Length != 0)
+    {
         memset(Buffer, 0, Length);
+        if(BusNumber == 0 && SlotNumber == 0x60 && RegisterNumber == 0x6C && Length == 4)
+        {
+            static const ULONG Pll = EmuNorthbridgePll();
+            memcpy(Buffer, &Pll, sizeof(Pll));
+        }
+    }
 
     EmuSwapFS(); // Xbox FS
 }
@@ -5108,7 +5160,19 @@ extern "C" xboxkrnl::PLIST_ENTRY __fastcall EmuExfInterlockedRemoveHeadList(
 }
 
 static thread_local UCHAR g_EmuCurrentIrql = 0;
-static xboxkrnl::PKDPC g_EmuPendingDpc = NULL;
+// Taken in the guest FS role, where a host lock that sleeps may not be usable
+// (see EmuCodeReadsKpcrIrql). It only ever guards a few loads and stores.
+static volatile LONG g_EmuDpcLock = 0;
+static void EmuAcquireDpcLock()
+{
+    while(InterlockedExchange(&g_EmuDpcLock, 1) != 0)
+        YieldProcessor();
+}
+static void EmuReleaseDpcLock()
+{
+    InterlockedExchange(&g_EmuDpcLock, 0);
+}
+static cxbx::interrupt::DpcQueue<xboxkrnl::KDPC, 64> g_EmuDpcQueue;
 extern "C"
 {
     ULONGLONG g_EmuKeInterruptTime = 0;
@@ -5201,7 +5265,10 @@ extern "C" VOID NTAPI EmuKeBugCheck(ULONG BugCheckCode)
             EmuSwapFS(); // legacy mode: plain toggle
         }
         // clang-format off
-        __asm mov byte ptr fs:[0x24], 0
+        if(g_bEmuKpcrIrqlUsed)
+        {
+            __asm mov byte ptr fs:[0x24], 0
+        }
         return;
         // clang-format on
     }
@@ -5430,23 +5497,21 @@ static void EmuInvokeDpc(xboxkrnl::PKDPC Dpc)
 
 static void EmuDispatchPendingDpc()
 {
-    if(g_EmuPendingDpc == NULL ||
-       !cxbx::interrupt::CanDispatchDpc(g_EmuCurrentIrql, EmuGetDpcRoutineActive() != 0))
-        return;
-
-    xboxkrnl::PKDPC Dpc = g_EmuPendingDpc;
-    g_EmuPendingDpc = NULL;
-
-    if(Dpc->Number == 0)
-        return;
-
-    if(!EmuDpcRoutineLooksValid(Dpc))
+    while(cxbx::interrupt::CanDispatchDpc(g_EmuCurrentIrql, EmuGetDpcRoutineActive() != 0))
     {
-        Dpc->Number = 0;
-        return;
-    }
+        EmuAcquireDpcLock();
+        xboxkrnl::PKDPC Dpc = g_EmuDpcQueue.Pop();
+        EmuReleaseDpcLock();
+        if(Dpc == NULL)
+            return;
 
-    EmuInvokeDpc(Dpc);
+        if(!EmuDpcRoutineLooksValid(Dpc))
+        {
+            Dpc->Number = 0;
+            continue;
+        }
+        EmuInvokeDpc(Dpc);
+    }
 }
 
 extern "C" VOID __fastcall EmuHalRequestSoftwareInterrupt(UCHAR Request)
@@ -6353,14 +6418,24 @@ static DWORD WINAPI EmuUsbInterruptThread(LPVOID)
         if(!EmuUsb0InterruptPending())
             continue;
 
+        if((g_EmuHalDisabledInterruptMask & (1u << EmuUsbInterruptLevel)) != 0)
+            continue;
+
         EmuSwapFS(); // Xbox FS
-        __try
-        {
-            Interrupt->ServiceRoutine(Interrupt, Interrupt->ServiceContext);
-        }
-        __except(EXCEPTION_EXECUTE_HANDLER)
-        {
-        }
+        cxbx::interrupt::Dispatch(g_EmuCurrentIrql, static_cast<UCHAR>(Interrupt->Irql),
+            [Interrupt]
+            {
+                __try
+                {
+                    Interrupt->ServiceRoutine(Interrupt, Interrupt->ServiceContext);
+                }
+                __except(EXCEPTION_EXECUTE_HANDLER)
+                {
+                    printf("USB ISR fault code=%08lX; source remains pending.\n",
+                           GetExceptionCode());
+                }
+            },
+            [] { EmuDispatchPendingDpc(); });
         EmuSwapFS(); // Win2k/XP FS
     }
 
@@ -6575,23 +6650,36 @@ static bool EmuDpcRoutineLooksValid(xboxkrnl::PKDPC Dpc)
 
 extern "C" BOOLEAN NTAPI EmuKeInsertQueueDpc(xboxkrnl::PKDPC Dpc, PVOID SystemArgument1, PVOID SystemArgument2)
 {
-    if(Dpc == NULL || Dpc->Number != 0)
+    if(Dpc == NULL)
         return FALSE;
 
-    Dpc->SystemArgument1 = SystemArgument1;
-    Dpc->SystemArgument2 = SystemArgument2;
-    Dpc->Number = 1;
+    const bool Defer =
+        !cxbx::interrupt::CanDispatchDpc(g_EmuCurrentIrql, EmuGetDpcRoutineActive() != 0);
+    EmuAcquireDpcLock();
+    bool Queued = Dpc->Number == 0;
+    if(Queued)
+    {
+        Dpc->SystemArgument1 = SystemArgument1;
+        Dpc->SystemArgument2 = SystemArgument2;
+        Dpc->Number = 1;
+        if(Defer && !g_EmuDpcQueue.Push(Dpc))
+        {
+            Dpc->Number = 0;
+            Queued = false;
+            printf("EmuKrnl (0x%lX): DPC queue overflow.\n", GetCurrentThreadId());
+        }
+    }
+    EmuReleaseDpcLock();
+    if(!Queued)
+        return FALSE;
 
     // Defer while a DPC is running OR while the caller holds a raised IRQL:
     // NT/Xbox semantics run DPCs only when IRQL drops below DISPATCH_LEVEL.
     // Dispatching synchronously from inside a KeRaiseIrqlToDpcLevel window
     // reenters the guest's own critical section (KOF2002's USB device-arrival
     // path queues its worker DPC exactly there).
-    if(!cxbx::interrupt::CanDispatchDpc(g_EmuCurrentIrql, EmuGetDpcRoutineActive() != 0))
-    {
-        g_EmuPendingDpc = Dpc;
+    if(Defer)
         return TRUE;
-    }
 
     if(!EmuDpcRoutineLooksValid(Dpc))
     {
@@ -6600,6 +6688,7 @@ extern "C" BOOLEAN NTAPI EmuKeInsertQueueDpc(xboxkrnl::PKDPC Dpc, PVOID SystemAr
     }
 
     EmuInvokeDpc(Dpc);
+    EmuDispatchPendingDpc(); // calls the routine queued while it was active
 
     return TRUE;
 }
@@ -6625,14 +6714,18 @@ extern "C" UCHAR NTAPI EmuKeRaiseIrqlToSynchLevel()
 
 extern "C" BOOLEAN NTAPI EmuKeRemoveQueueDpc(xboxkrnl::PKDPC Dpc)
 {
-    if(Dpc == NULL || Dpc->Number == 0)
+    if(Dpc == NULL)
         return FALSE;
 
-    if(g_EmuPendingDpc == Dpc)
-        g_EmuPendingDpc = NULL;
-
-    Dpc->Number = 0;
-    return TRUE;
+    EmuAcquireDpcLock();
+    const BOOLEAN Removed = Dpc->Number != 0;
+    if(Removed)
+    {
+        g_EmuDpcQueue.Remove(Dpc);
+        Dpc->Number = 0;
+    }
+    EmuReleaseDpcLock();
+    return Removed;
 }
 
 extern "C" ULONG NTAPI EmuKeResumeThread(xboxkrnl::PKTHREAD Thread)
@@ -10572,6 +10665,21 @@ XBSYSAPI EXPORTNUM(190) NTSTATUS NTAPI xboxkrnl::NtCreateFile(
     NTSTATUS ret = NtDll::NtCreateFile(
         FileHandle, NtDesiredAccess, &NtObjAttr, (NtDll::IO_STATUS_BLOCK*)IoStatusBlock,
         (NtDll::LARGE_INTEGER*)AllocationSize, FileAttributes, ShareAccess, CreateDisposition, HostCreateOptions, NULL, NULL);
+
+    // Host software such as a virus scanner or indexer can hold a file the guest
+    // has just written. A console has no other processes, so titles treat the
+    // refusal as fatal (Kodi cannot save its settings and reboots). Wait briefly;
+    // a conflict between two guest handles still fails after the last attempt.
+    for(int Attempt = 0; ret == (NTSTATUS)0xC0000043L /* STATUS_SHARING_VIOLATION */ && Attempt < 25; ++Attempt)
+    {
+        Sleep(10);
+        ret = NtDll::NtCreateFile(
+            FileHandle, NtDesiredAccess, &NtObjAttr, (NtDll::IO_STATUS_BLOCK*)IoStatusBlock,
+            (NtDll::LARGE_INTEGER*)AllocationSize, FileAttributes, ShareAccess, CreateDisposition, HostCreateOptions, NULL, NULL);
+        if(ret != (NTSTATUS)0xC0000043L)
+            printf("EmuKrnl (0x%lX): NtCreateFile host sharing conflict cleared after %d ms.\n",
+                   GetCurrentThreadId(), (Attempt + 1) * 10);
+    }
 
     if(ret == STATUS_SUCCESS && FileHandle != NULL)
     {

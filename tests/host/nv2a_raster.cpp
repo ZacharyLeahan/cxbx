@@ -303,6 +303,17 @@ int main()
         return 1;
     }
 
+    // The first pair is the video-range offset Kodi runs as its second stage.
+    if(!cxbx::nv2a::CanRunRegisterCombinerStage(0x0C200120u, 0x00000C00u) ||
+       !cxbx::nv2a::CanRunRegisterCombinerStage(0x1C200000u, 0x00000C00u) ||
+       cxbx::nv2a::CanRunRegisterCombinerStage(0x0D200000u, 0x00000C00u) ||
+       cxbx::nv2a::CanRunRegisterCombinerStage(0x0C200000u, 0x00000D00u) ||
+       cxbx::nv2a::CanRunRegisterCombinerStage(0x0C0C0000u, 0x000020C0u))
+    {
+        std::fputs("unsupported combiner stages must be recognized\n", stderr);
+        return 1;
+    }
+
     cxbx::nv2a::FinalCombinerRegisters registers = {};
     registers.r0 = 0x7A123456u;
     if(cxbx::nv2a::RunFinalCombiner(0x0000000Cu, 0x00001C80u,

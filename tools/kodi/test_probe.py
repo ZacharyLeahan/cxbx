@@ -48,6 +48,21 @@ class ProbeTests(unittest.TestCase):
             self.assertIn(name, refs[str(n)])
         self.assertIn(refs['9999'], ('unknown', 'review'))
 
+    def test_session_frames_and_verdict(self):
+        try:
+            import session
+        except ImportError as error:  # psutil is only needed to run a session
+            self.skipTest(str(error))
+        frames = session.Presents()
+        self.assertEqual(frames.feed(b'NVCRC| frame=1\nNVC'), 1)
+        self.assertEqual(frames.feed(b'RC| frame=2\n'), 1)
+        self.assertEqual(frames.feed(b'other\n'), 0)
+        self.assertEqual(frames.count, 2)
+        good = dict(exceptions=[], presents=5, reached_deadline=True)
+        self.assertEqual(session.verdict(good)[1], 0)
+        self.assertEqual(session.verdict(dict(good, reached_deadline=False))[1], 1)
+        self.assertEqual(session.verdict(dict(good, stalled_after=3.0))[1], 3)
+
 
 if __name__ == '__main__':
     unittest.main()
