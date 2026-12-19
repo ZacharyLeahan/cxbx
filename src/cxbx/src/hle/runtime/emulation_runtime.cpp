@@ -14063,7 +14063,7 @@ static bool EmuTryContinueStackGuard(LPEXCEPTION_POINTERS e)
     return true;
 }
 
-static LONG WINAPI EmuVectoredExceptionHandler(LPEXCEPTION_POINTERS e)
+static LONG EmuHandleVectoredException(LPEXCEPTION_POINTERS e)
 {
     if(EmuTryContinueStackGuard(e))
     {
@@ -14731,6 +14731,32 @@ static LONG WINAPI EmuVectoredExceptionHandler(LPEXCEPTION_POINTERS e)
 void EmuThreadFaultExit()
 {
     ExitThread(0);
+}
+
+// The debug registers belong to whoever attached. The saved context is as old as
+// the fault: continuing with it restores them, which erases a breakpoint set
+// while this handler ran and brings back one that was removed. Titles fault
+// here for every device access, so either happens often.
+static LONG WINAPI EmuVectoredExceptionHandler(LPEXCEPTION_POINTERS e)
+{
+    const bool HasContext = e != NULL && e->ExceptionRecord != NULL &&
+                            e->ContextRecord != NULL;
+    // A hardware breakpoint hit that was pending when its debugger detached.
+    if(HasContext && e->ExceptionRecord->ExceptionCode == EXCEPTION_SINGLE_STEP &&
+       (e->ContextRecord->Dr6 & 0x0F) != 0 && !IsDebuggerPresent())
+    {
+        CONTEXT* Context = e->ContextRecord;
+        Context->Dr0 = Context->Dr1 = Context->Dr2 = Context->Dr3 = 0;
+        Context->Dr6 = Context->Dr7 = 0;
+        Context->ContextFlags |= CONTEXT_DEBUG_REGISTERS;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    const LONG Result = EmuHandleVectoredException(e);
+    if(Result == EXCEPTION_CONTINUE_EXECUTION && HasContext)
+    {
+        e->ContextRecord->ContextFlags &= ~(CONTEXT_DEBUG_REGISTERS & ~CONTEXT_i386);
+    }
+    return Result;
 }
 
 static PVOID g_hEmuVectoredExceptionHandler = NULL;
