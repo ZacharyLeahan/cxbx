@@ -18,7 +18,8 @@ inline constexpr std::uint32_t CF = 1, PF = 4, AF = 0x10, ZF = 0x40, SF = 0x80, 
 
 [[nodiscard]] inline std::uint32_t Mask(unsigned size) noexcept
 {
-    return size == 4 ? 0xFFFFFFFFu : size == 2 ? 0xFFFFu : 0xFFu;
+    return size == 4 ? 0xFFFFFFFFu : size == 2 ? 0xFFFFu
+                                               : 0xFFu;
 }
 
 [[nodiscard]] inline std::uint32_t ReadRegister(const Cpu& cpu, unsigned index, unsigned size) noexcept
@@ -57,7 +58,8 @@ inline std::uint32_t Alu(Cpu& cpu, unsigned op, std::uint32_t a, std::uint32_t b
     b &= mask;
     if(op == 1 || op == 4 || op == 6)
     {
-        const std::uint32_t r = op == 1 ? a | b : op == 4 ? a & b : a ^ b;
+        const std::uint32_t r = op == 1 ? a | b : op == 4 ? a & b
+                                                          : a ^ b;
         SetResultFlags(cpu, r, size, 0);
         return r;
     }
@@ -89,13 +91,15 @@ bool Execute(Cpu& cpu, const std::uint8_t* code, std::uint32_t fault,
         ++p;
     }
     const unsigned wide = word ? 2 : 4;
-    const auto imm = [&p](unsigned size) {
+    const auto imm = [&p](unsigned size)
+    {
         std::uint32_t value = 0;
         std::memcpy(&value, p, size);
         p += size;
         return value;
     };
-    const auto finish = [&] {
+    const auto finish = [&]
+    {
         next.eip = cpu.eip + static_cast<std::uint32_t>(p - code);
         cpu = next;
         return true;
@@ -155,7 +159,8 @@ bool Execute(Cpu& cpu, const std::uint8_t* code, std::uint32_t fault,
             const std::uint32_t value = read(fault, wide);
             next.eflags = (next.eflags & ~CF) | ((value & bit) ? CF : 0);
             if(r != 4)
-                write(fault, wide, r == 5 ? value | bit : r == 6 ? value & ~bit : value ^ bit);
+                write(fault, wide, r == 5 ? value | bit : r == 6 ? value & ~bit
+                                                                 : value ^ bit);
             return finish();
         }
         return false;
@@ -180,38 +185,46 @@ bool Execute(Cpu& cpu, const std::uint8_t* code, std::uint32_t fault,
     }
     switch(op)
     {
-        case 0x80: case 0x81: case 0x83:
+        case 0x80:
+        case 0x81:
+        case 0x83:
         {
             const std::uint32_t value = op == 0x81
-                ? imm(wide)
-                : static_cast<std::uint32_t>(static_cast<std::int8_t>(imm(1)));
+                                            ? imm(wide)
+                                            : static_cast<std::uint32_t>(static_cast<std::int8_t>(imm(1)));
             const std::uint32_t result = Alu(next, r, read(fault, size), value, size);
             if(r != 7)
                 write(fault, size, result);
             return finish();
         }
-        case 0x84: case 0x85:
+        case 0x84:
+        case 0x85:
             Alu(next, 4, read(fault, size), ReadRegister(cpu, r, size), size);
             return finish();
-        case 0x86: case 0x87:
+        case 0x86:
+        case 0x87:
         {
             const std::uint32_t value = read(fault, size);
             write(fault, size, ReadRegister(cpu, r, size));
             WriteRegister(next, r, size, value);
             return finish();
         }
-        case 0x88: case 0x89:
+        case 0x88:
+        case 0x89:
             write(fault, size, ReadRegister(cpu, r, size));
             return finish();
-        case 0x8A: case 0x8B:
+        case 0x8A:
+        case 0x8B:
             WriteRegister(next, r, size, read(fault, size));
             return finish();
-        case 0xC6: case 0xC7:
+        case 0xC6:
+        case 0xC7:
             if(r != 0)
                 return false;
             write(fault, size, imm(size));
             return finish();
-        case 0xF6: case 0xF7:
+        case 0xF6:
+        case 0xF7:
             if(r == 0)
             {
                 const std::uint32_t value = imm(size);
@@ -224,7 +237,8 @@ bool Execute(Cpu& cpu, const std::uint8_t* code, std::uint32_t fault,
                 return finish();
             }
             return false;
-        case 0xFE: case 0xFF:
+        case 0xFE:
+        case 0xFF:
             if(r < 2) // inc and dec keep CF
             {
                 const std::uint32_t result = Alu(next, r ? 5 : 0, read(fault, size), 1, size);

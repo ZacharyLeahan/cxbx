@@ -30,15 +30,14 @@ int main()
     std::uint32_t pending = 1;
     std::uint32_t enable = 1;
     Dispatch(irql, 3, [&]
-    {
+             {
         check(irql == 3, "ISR observes interrupt IRQL");
         enable = 0;
         queued = true;
         check(!CanDispatchDpc(irql, false), "DPC cannot run inside ISR");
         check(!event, "event is not forced signaled");
-        isrReturned = true;
-    }, [&]
-    {
+        isrReturned = true; }, [&]
+             {
         check(isrReturned && queued, "deferred work follows ISR return");
         check(irql == 0, "interrupted IRQL restored before drain");
         Dispatch(irql, DispatchLevel, [&]
@@ -49,8 +48,7 @@ int main()
             event = true;
             enable = 1; // guest, not the delivery helper, re-enables master
         }, [] {});
-        check(irql == 0, "interrupted IRQL restored after DPC");
-    });
+        check(irql == 0, "interrupted IRQL restored after DPC"); });
     check(event && pending == 0 && enable == 1, "guest completes event sequence");
 
     pending = 1;
@@ -60,7 +58,8 @@ int main()
 
     irql = DispatchLevel;
     unsigned drains = 0;
-    Dispatch(irql, 3, [] {}, [&] { ++drains; });
+    Dispatch(irql, 3, [] {}, [&]
+             { ++drains; });
     check(irql == DispatchLevel && drains == 0,
           "raised interrupted IRQL keeps DPC deferred");
     check(!CanDispatchDpc(0, true), "active DPC prevents reentry");
@@ -73,18 +72,18 @@ int main()
     PrepareDpcForInvocation(&dpc);
     check(dpc.Number == 0, "DPC dequeued before invocation");
     Dispatch(irql, DispatchLevel, [&]
-    {
-        dpc.Number = 1; // callback queues itself again
-    }, [] {});
+             {
+                 dpc.Number = 1; // callback queues itself again
+             },
+             [] {});
     check(dpc.Number == 1, "completion preserves callback requeue");
 
     auto* released = new GuestDpc;
     PrepareDpcForInvocation(released);
     Dispatch(irql, DispatchLevel, [&]
-    {
+             {
         delete released; // callback can release its own storage
-        released = nullptr;
-    }, [] {});
+        released = nullptr; }, [] {});
     check(released == nullptr, "completion does not touch released DPC storage");
 
     GuestDpc a, b, c;

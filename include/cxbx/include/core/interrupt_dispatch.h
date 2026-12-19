@@ -52,7 +52,7 @@ void Dispatch(std::uint8_t& currentIrql, std::uint8_t serviceIrql,
 template <typename Dpc, std::size_t Capacity>
 class DpcQueue
 {
-public:
+  public:
     [[nodiscard]] bool Push(Dpc* dpc) noexcept
     {
         if(m_count == Capacity)
@@ -85,7 +85,7 @@ public:
         return removed;
     }
 
-private:
+  private:
     Dpc* m_items[Capacity]{};
     std::size_t m_head = 0;
     std::size_t m_count = 0;

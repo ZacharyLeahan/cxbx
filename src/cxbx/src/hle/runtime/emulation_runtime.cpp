@@ -2755,8 +2755,10 @@ extern "C" void EmuNv2aRaiseVblank()
 extern "C" int EmuNv2aHardwareInterruptPending(bool SystemDisabled)
 {
     return cxbx::interrupt::HardwareLineAsserted(
-        EmuNv2aPendingPmcInterrupts(),
-        EmuNv2aCachedRegister(NV_PMC_INTR_EN_0, 0), SystemDisabled) ? 1 : 0;
+               EmuNv2aPendingPmcInterrupts(),
+               EmuNv2aCachedRegister(NV_PMC_INTR_EN_0, 0), SystemDisabled)
+               ? 1
+               : 0;
 }
 
 static bool EmuNv2aRamhtLookup(ULONG Handle, ULONG* Instance, ULONG* Class)
@@ -3553,7 +3555,7 @@ static void EmuNv2aHandlePgraphMethod(ULONG Subchannel, ULONG Method, ULONG Data
         AcquireSRWLockExclusive(&g_TrapLock);
         if(g_TrapCount < TrapCapacity)
         {
-            g_Traps[(g_TrapHead + g_TrapCount) % TrapCapacity] = {Data, g_ParameterA, g_ParameterB};
+            g_Traps[(g_TrapHead + g_TrapCount) % TrapCapacity] = { Data, g_ParameterA, g_ParameterB };
             if(++g_TrapCount == 1)
                 EmuPublishTrap();
         }
@@ -5046,8 +5048,8 @@ static bool EmuNv2aTextureFormatCodeInfo(
             *Kind = 3;
             *Swizzled = true;
             return true; // SZ_A4R4G4B4
-        case 0x19: // SZ_A8
-        case 0x1F: // LU_IMAGE_A8
+        case 0x19:       // SZ_A8
+        case 0x1F:       // LU_IMAGE_A8
             *Bpp = 1;
             *Kind = 6;
             *Swizzled = Color == 0x19;
@@ -5153,7 +5155,10 @@ static ULONG EmuNv2aUnpackTexel(ULONG Raw, ULONG Kind)
             B = (Raw & 0xF) << 4;
             break;
         case 4: R = G = B = Raw & 0xFF; break;
-        case 6: R = G = B = 0xFF; A = Raw & 0xFF; break;
+        case 6:
+            R = G = B = 0xFF;
+            A = Raw & 0xFF;
+            break;
     }
     return (A << 24) | (R << 16) | (G << 8) | B;
 }
@@ -11004,7 +11009,8 @@ static void EmuNv2aRunPusher()
     // Keep DMA control flow in bus addresses, including jump targets,
     // but fetch words through the high CPU alias of a real DMA pool.
     const ULONG alias = Put < 0x04000000 && EmuContiguousBlockBase(Put | 0x80000000, NULL)
-        ? 0x80000000 : 0;
+                            ? 0x80000000
+                            : 0;
     ULONG BlockBase = EmuContiguousBlockBase(Put | alias, NULL) & ~alias;
     bool HostMode = BlockBase != 0;
     ULONG BaseAddress = 0;
@@ -13053,12 +13059,13 @@ static bool EmuTryEmulateMmioAccess(LPEXCEPTION_POINTERS e)
         // General single-operand decoder for the shapes not matched above.
         {
             CONTEXT* C = e->ContextRecord;
-            cxbx::mmio::Cpu Cpu{{C->Eax, C->Ecx, C->Edx, C->Ebx, C->Esp, C->Ebp, C->Esi, C->Edi},
-                                C->EFlags, C->Eip};
-            if(cxbx::mmio::Execute(Cpu, Instruction, FaultAddress,
-                   [](ULONG Address, ULONG Size) { return EmuReadMmio(Address, Size); },
-                   [](ULONG Address, ULONG Size, ULONG Value) { EmuWriteMmio(Address, Size, Value); },
-                   [](ULONG Address, ULONG Value) { *reinterpret_cast<ULONG*>(Address) = Value; }))
+            cxbx::mmio::Cpu Cpu{ { C->Eax, C->Ecx, C->Edx, C->Ebx, C->Esp, C->Ebp, C->Esi, C->Edi },
+                                 C->EFlags,
+                                 C->Eip };
+            if(cxbx::mmio::Execute(Cpu, Instruction, FaultAddress, [](ULONG Address, ULONG Size)
+                                   { return EmuReadMmio(Address, Size); }, [](ULONG Address, ULONG Size, ULONG Value)
+                                   { EmuWriteMmio(Address, Size, Value); }, [](ULONG Address, ULONG Value)
+                                   { *reinterpret_cast<ULONG*>(Address) = Value; }))
             {
                 C->Eax = Cpu.reg[0];
                 C->Ecx = Cpu.reg[1];

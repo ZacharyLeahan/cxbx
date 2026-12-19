@@ -175,7 +175,8 @@ extern thread_local ULONG g_EmuUserApcDepth;
 // Keep each logical count change and its host transition atomic.
 static std::mutex g_EmuThreadSuspendCountsMutex;
 static std::map<DWORD, EmuThreadSuspendState> g_EmuThreadSuspendCounts;
-static auto g_EmuSymbolicLinks = [] {
+static auto g_EmuSymbolicLinks = []
+{
     std::map<std::string, std::string> links;
     if(getenv("CXBX_DEFAULT_XBE_ON_DISC") != NULL)
         links["\\??\\D:"] = "\\Device\\CdRom0";
@@ -5790,9 +5791,8 @@ static DWORD WINAPI EmuVblankThread(LPVOID)
             continue;
 
         EmuSwapFS(); // Xbox FS
-        cxbx::interrupt::Dispatch(g_EmuCurrentIrql, static_cast<UCHAR>(Interrupt->Irql),
-            [Interrupt]
-            {
+        cxbx::interrupt::Dispatch(g_EmuCurrentIrql, static_cast<UCHAR>(Interrupt->Irql), [Interrupt]
+                                  {
                 __try
                 {
                     Interrupt->ServiceRoutine(Interrupt, Interrupt->ServiceContext);
@@ -5801,9 +5801,8 @@ static DWORD WINAPI EmuVblankThread(LPVOID)
                 {
                     printf("NV2A display ISR fault code=%08lX; source remains pending.\n",
                            GetExceptionCode());
-                }
-            },
-            [] { EmuDispatchPendingDpc(); });
+                } }, []
+                                  { EmuDispatchPendingDpc(); });
         EmuSwapFS(); // Win2k/XP FS
 
         // Pending state and masks belong to the guest. Its ISR may leave the
@@ -6422,9 +6421,8 @@ static DWORD WINAPI EmuUsbInterruptThread(LPVOID)
             continue;
 
         EmuSwapFS(); // Xbox FS
-        cxbx::interrupt::Dispatch(g_EmuCurrentIrql, static_cast<UCHAR>(Interrupt->Irql),
-            [Interrupt]
-            {
+        cxbx::interrupt::Dispatch(g_EmuCurrentIrql, static_cast<UCHAR>(Interrupt->Irql), [Interrupt]
+                                  {
                 __try
                 {
                     Interrupt->ServiceRoutine(Interrupt, Interrupt->ServiceContext);
@@ -6433,9 +6431,8 @@ static DWORD WINAPI EmuUsbInterruptThread(LPVOID)
                 {
                     printf("USB ISR fault code=%08lX; source remains pending.\n",
                            GetExceptionCode());
-                }
-            },
-            [] { EmuDispatchPendingDpc(); });
+                } }, []
+                                  { EmuDispatchPendingDpc(); });
         EmuSwapFS(); // Win2k/XP FS
     }
 
@@ -11434,11 +11431,16 @@ XBSYSAPI EXPORTNUM(210) NTSTATUS NTAPI xboxkrnl::NtQueryFullAttributesFile(
     {
         switch(path[prefix])
         {
-            case 'T': case 't': root = g_hTDrive; break;
-            case 'U': case 'u': root = g_hUDrive; break;
-            case 'X': case 'x': root = g_hXDrive; break;
-            case 'Y': case 'y': root = g_hYDrive; break;
-            case 'Z': case 'z': root = g_hZDrive; break;
+            case 'T':
+            case 't': root = g_hTDrive; break;
+            case 'U':
+            case 'u': root = g_hUDrive; break;
+            case 'X':
+            case 'x': root = g_hXDrive; break;
+            case 'Y':
+            case 'y': root = g_hYDrive; break;
+            case 'Z':
+            case 'z': root = g_hZDrive; break;
             default: root = g_hCurDir; break;
         }
         path.erase(0, prefix + 3);
@@ -13069,14 +13071,15 @@ EmuXboxKernelVersion EmuXboxKrnlVersion = {
 static char g_XeImageFileNameBuffer[] = "D:\\xboxkrnl.exe";
 namespace xboxkrnl
 {
-STRING EmuXeImageFileName = []() -> STRING {
+STRING EmuXeImageFileName = []() -> STRING
+{
     // XODK derives the D: link target from the device path of the running XBE.
     // Only opt in when launching a staged default.xbe at the title root.
     static char discTitle[] = "\\Device\\CdRom0\\default.xbe";
-    if (getenv("CXBX_DEFAULT_XBE_ON_DISC") != NULL)
-        return {sizeof(discTitle) - 1, sizeof(discTitle), discTitle};
-    return {sizeof(g_XeImageFileNameBuffer) - 1, sizeof(g_XeImageFileNameBuffer),
-            g_XeImageFileNameBuffer};
+    if(getenv("CXBX_DEFAULT_XBE_ON_DISC") != NULL)
+        return { sizeof(discTitle) - 1, sizeof(discTitle), discTitle };
+    return { sizeof(g_XeImageFileNameBuffer) - 1, sizeof(g_XeImageFileNameBuffer),
+             g_XeImageFileNameBuffer };
 }();
 }
 
