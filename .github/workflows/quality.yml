@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   build-and-test:
-    runs-on: windows-2025
+    runs-on: windows-2022
     timeout-minutes: 30
 
     defaults:
@@ -129,7 +129,7 @@ jobs:
 
   native-x64-asan:
     name: Native x64 ASan (advisory)
-    runs-on: windows-2025
+    runs-on: windows-2022
     timeout-minutes: 20
     continue-on-error: true
 
