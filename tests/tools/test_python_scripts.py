@@ -46,7 +46,7 @@ class ScriptTests(unittest.TestCase):
 
     def test_tidy_receives_unescaped_json_and_only_compiled_files(self) -> None:
         with tempfile.TemporaryDirectory(prefix="cxbx scripts ") as temp:
-            root = Path(temp)
+            root = Path(temp).resolve()
             (root / "compile_commands.json").write_text(
                 json.dumps([{"directory": str(root), "file": "src/a.cpp"}]), encoding="utf-8"
             )
@@ -56,7 +56,7 @@ class ScriptTests(unittest.TestCase):
                 clang_tidy_diff.analyze(root, "base", "HEAD", root)
                 command = run.call_args_list[-1].args[0]
                 filters = json.loads(command[2].removeprefix("--line-filter="))
-                self.assertEqual(filters, [{"name": str((root / "src/a.cpp").resolve()), "lines": [[2, 4]]}])
+                self.assertEqual(filters, [{"name": str(root / "src/a.cpp"), "lines": [[2, 4]]}])
                 self.assertEqual(command[4:], [str(root / "src/a.cpp")])
 
     def test_xdk_assets_flags_and_vc7_fallback(self) -> None:
