@@ -18,3 +18,4 @@ option(
   value : false,
   description : 'Build only the native x86_64 Clang ASan host-test lane.',
 )
+option('stage_dxvk', type : 'boolean', value : true, description : 'Bundle optional D3D8 host overrides. Disable for NV2A-only builds.')

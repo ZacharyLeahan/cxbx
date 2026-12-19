@@ -723,6 +723,7 @@ cxbx_launcher = executable(
 # 2026-08-12 Windows update d3d8 rasterizes nothing for the HLE). Kept in a
 # host-d3d8 subdirectory so the launcher process itself does not import it.
 python = import('python').find_installation()
+if get_option('stage_dxvk')
 host_d3d8_dlls = custom_target(
   'host_d3d8_stage',
   input : files(
@@ -738,3 +739,4 @@ host_d3d8_dlls = custom_target(
   ],
   build_by_default : true,
 )
+endif

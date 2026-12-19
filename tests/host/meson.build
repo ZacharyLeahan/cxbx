@@ -1,3 +1,16 @@
+host_interrupt_dispatch_test = executable(
+  'host_irq_contract_test',
+  'interrupt_dispatch.cpp',
+  include_directories : cxbx_public_inc,
+  install : false,
+)
+if build_host_asan
+  test('host-interrupt-dispatch', host_interrupt_dispatch_test,
+    env : cxbx_host_asan_test_env, suite : 'sanitizer')
+else
+  test('host-interrupt-dispatch', host_interrupt_dispatch_test)
+endif
+
 if not build_host_asan
   launcher_session_test = executable(
     'launcher_session_test',

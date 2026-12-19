@@ -68,6 +68,7 @@ namespace NtDll
 #include "fs_emulation.h"
 #include "file_emulation.h"
 #include "core/trace.h"
+#include "core/interrupt_dispatch.h"
 #include "core/xbox_memory.h"
 #include "shared_runtime_state.h"
 
@@ -5406,9 +5407,31 @@ static void EmuSetDpcRoutineActive(ULONG Value)
 
 static bool EmuDpcRoutineLooksValid(xboxkrnl::PKDPC Dpc);
 
+static void EmuInvokeDpc(xboxkrnl::PKDPC Dpc)
+{
+    const ULONG PreviousActive = EmuGetDpcRoutineActive();
+    const UCHAR PreviousIrql = g_EmuCurrentIrql;
+    cxbx::interrupt::PrepareDpcForInvocation(Dpc);
+    EmuSetDpcRoutineActive(1);
+    g_EmuCurrentIrql = cxbx::interrupt::DispatchLevel;
+    __try
+    {
+        ((EmuDeferredRoutine)Dpc->DeferredRoutine)(
+            Dpc, Dpc->DeferredContext, Dpc->SystemArgument1, Dpc->SystemArgument2);
+    }
+    __finally
+    {
+        // Do not consume a guest exception or leak the DPC/IRQL state when one
+        // propagates. The normal guest exception path retains its fault context.
+        g_EmuCurrentIrql = PreviousIrql;
+        EmuSetDpcRoutineActive(PreviousActive);
+    }
+}
+
 static void EmuDispatchPendingDpc()
 {
-    if(g_EmuPendingDpc == NULL || EmuGetDpcRoutineActive() != 0)
+    if(g_EmuPendingDpc == NULL ||
+       !cxbx::interrupt::CanDispatchDpc(g_EmuCurrentIrql, EmuGetDpcRoutineActive() != 0))
         return;
 
     xboxkrnl::PKDPC Dpc = g_EmuPendingDpc;
@@ -5423,13 +5446,7 @@ static void EmuDispatchPendingDpc()
         return;
     }
 
-    ULONG PreviousActive = EmuGetDpcRoutineActive();
-    EmuSetDpcRoutineActive(1);
-
-    ((EmuDeferredRoutine)Dpc->DeferredRoutine)(Dpc, Dpc->DeferredContext, Dpc->SystemArgument1, Dpc->SystemArgument2);
-    Dpc->Number = 0;
-
-    EmuSetDpcRoutineActive(PreviousActive);
+    EmuInvokeDpc(Dpc);
 }
 
 extern "C" VOID __fastcall EmuHalRequestSoftwareInterrupt(UCHAR Request)
@@ -5675,9 +5692,7 @@ extern "C" ULONG NTAPI EmuHalGetInterruptVector(ULONG BusInterruptLevel, PUCHAR 
 // and queues the DPC that signals the vblank event, releasing the render loop.
 // ---------------------------------------------------------------------------
 extern "C" void EmuNv2aRaiseVblank();
-extern "C" void EmuNv2aAckVblank();
-extern "C" void EmuNv2aEnableGpuInterrupts();
-extern "C" int EmuNv2aVblankEnabled();
+extern "C" int EmuNv2aHardwareInterruptPending(bool SystemDisabled);
 extern "C" int EmuNv2aRenderStarted();
 
 static const ULONG EmuDisplayInterruptLevel = 3;
@@ -5698,9 +5713,6 @@ static DWORD WINAPI EmuVblankThread(LPVOID)
         if(Interrupt == NULL || !Interrupt->Connected || Interrupt->ServiceRoutine == NULL)
             continue;
 
-        if(!EmuNv2aVblankEnabled())
-            continue;
-
         // Hold off until render-state init is done (first pushbuffer submitted);
         // firing the ISR during early GPU init races the main thread and crashes.
         if(!EmuNv2aRenderStarted())
@@ -5708,25 +5720,29 @@ static DWORD WINAPI EmuVblankThread(LPVOID)
 
         EmuNv2aRaiseVblank();
 
+        if(!EmuNv2aHardwareInterruptPending(
+               (g_EmuHalDisabledInterruptMask & (1u << EmuDisplayInterruptLevel)) != 0))
+            continue;
+
         EmuSwapFS(); // Xbox FS
-        __try
-        {
-            Interrupt->ServiceRoutine(Interrupt, Interrupt->ServiceContext);
-        }
-        __except(EXCEPTION_EXECUTE_HANDLER)
-        {
-        }
+        cxbx::interrupt::Dispatch(g_EmuCurrentIrql, static_cast<UCHAR>(Interrupt->Irql),
+            [Interrupt]
+            {
+                __try
+                {
+                    Interrupt->ServiceRoutine(Interrupt, Interrupt->ServiceContext);
+                }
+                __except(EXCEPTION_EXECUTE_HANDLER)
+                {
+                    printf("NV2A display ISR fault code=%08lX; source remains pending.\n",
+                           GetExceptionCode());
+                }
+            },
+            [] { EmuDispatchPendingDpc(); });
         EmuSwapFS(); // Win2k/XP FS
 
-        // The ISR acknowledges vblank out-of-band (legacy port I/O), so clear the
-        // pending bit here; otherwise PMC_INTR_0 stays PCRTC-pending forever and
-        // the title's interrupt state machine deadlocks.
-        EmuNv2aAckVblank();
-
-        // Re-enable PMC interrupts on the title's behalf: its vblank path masks
-        // them and re-enables via a callback slot that is null in this HLE, so
-        // without this its vblank-wait loop stays masked and never advances.
-        EmuNv2aEnableGpuInterrupts();
+        // Pending state and masks belong to the guest. Its ISR may leave the
+        // source asserted, or keep master delivery masked until its DPC runs.
     }
 
     return 0;
@@ -6571,7 +6587,7 @@ extern "C" BOOLEAN NTAPI EmuKeInsertQueueDpc(xboxkrnl::PKDPC Dpc, PVOID SystemAr
     // Dispatching synchronously from inside a KeRaiseIrqlToDpcLevel window
     // reenters the guest's own critical section (KOF2002's USB device-arrival
     // path queues its worker DPC exactly there).
-    if(EmuGetDpcRoutineActive() != 0 || g_EmuCurrentIrql >= 2)
+    if(!cxbx::interrupt::CanDispatchDpc(g_EmuCurrentIrql, EmuGetDpcRoutineActive() != 0))
     {
         g_EmuPendingDpc = Dpc;
         return TRUE;
@@ -6583,13 +6599,7 @@ extern "C" BOOLEAN NTAPI EmuKeInsertQueueDpc(xboxkrnl::PKDPC Dpc, PVOID SystemAr
         return TRUE;
     }
 
-    ULONG PreviousActive = EmuGetDpcRoutineActive();
-    EmuSetDpcRoutineActive(1);
-
-    ((EmuDeferredRoutine)Dpc->DeferredRoutine)(Dpc, Dpc->DeferredContext, SystemArgument1, SystemArgument2);
-    Dpc->Number = 0;
-
-    EmuSetDpcRoutineActive(PreviousActive);
+    EmuInvokeDpc(Dpc);
 
     return TRUE;
 }
@@ -9021,14 +9031,19 @@ XBSYSAPI EXPORTNUM(166) xboxkrnl::PVOID NTAPI xboxkrnl::MmAllocateContiguousMemo
         // XODK's OHCI pool converts bus addresses back to pointers by
         // setting bit 31. Its periodic list compares these pointers directly
         // with the original allocation, so a second alias cannot work.
+        // XODK's GPU ring also reconstructs GET as (0x80000000 | phys)
+        // and compares it with the allocation. A low PUT would never wrap.
+        const bool usb = ProtectionType == (PAGE_READWRITE | PAGE_NOCACHE) &&
+                         HighestAcceptableAddress == EmuXboxPhysicalMemoryBytes;
+        const bool push = ProtectionType == (PAGE_READWRITE | PAGE_WRITECOMBINE) &&
+                          HighestAcceptableAddress == 0x03FFAFFF && Alignment == 0;
         if(getenv("CXBX_DEFAULT_XBE_ON_DISC") != NULL &&
-           ProtectionType == (PAGE_READWRITE | PAGE_NOCACHE) &&
-           LowestAcceptableAddress == 0 && HighestAcceptableAddress == EmuXboxPhysicalMemoryBytes &&
+           (usb || push) && LowestAcceptableAddress == 0 &&
            Alignment <= 0x10000 && AllocationSize <= EmuXboxPhysicalMemoryBytes &&
            g_EmuNextContiguousPhysicalAddress < EmuXboxPhysicalMemoryBytes)
         {
             for(ULONG phys = (g_EmuNextContiguousPhysicalAddress + 0xffff) & ~0xffffUL;
-                phys <= EmuXboxPhysicalMemoryBytes - AllocationSize; phys += 0x10000)
+                phys <= EmuXboxPhysicalMemoryBytes - AllocationSize && phys + AllocationSize - 1 <= HighestAcceptableAddress; phys += 0x10000)
             {
                 // The launcher reserves the physical window as 16 MiB fences.
                 // Only commit untouched pages inside one of those reservations.

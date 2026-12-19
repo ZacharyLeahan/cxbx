@@ -50,6 +50,7 @@ namespace xboxkrnl
 #include "core/nv2a_raster.h"
 #include "core/nvnet.h"
 #include "core/trace.h"
+#include "core/interrupt_dispatch.h"
 #include "hw/nv2a_device_state.h"
 #include "hw/nv2a_pfifo.h"
 #include "hw/nv2a_pgraph_combiner_state.h"
@@ -2704,6 +2705,17 @@ static ULONG EmuNv2aPendingPmcInterrupts()
     if((PcrtcIntr & PcrtcIntrEn) != 0)
         Pending |= EmuNv2aPmcIntrPcrtc;
 
+    static const bool TraceInterrupts = getenv("CXBX_TRACE_IRQ") != nullptr;
+    if(TraceInterrupts)
+    {
+        static volatile LONG Samples = 0;
+        LONG sample = InterlockedIncrement(&Samples);
+        if(sample <= 24 || (sample > 0 && (sample & (sample - 1)) == 0))
+            printf("NV2A IRQ sample=%ld PMC=%08lX FIFO=%08lX/%08lX DEBUG=%08lX GRAPH=%08lX/%08lX CRTC=%08lX/%08lX\n",
+                   sample, Pending, PfifoIntr, PfifoIntrEn, EmuNv2aCachedRegister(0x2080, 0),
+                   PgraphIntr, PgraphIntrEn, PcrtcIntr, PcrtcIntrEn);
+    }
+
     return Pending;
 }
 
@@ -2718,35 +2730,13 @@ extern "C" void EmuNv2aRaiseVblank()
     EmuNv2aStoreRegister(NV_PCRTC_INTR_0, Intr | EmuNv2aPcrtcIntrVblank);
 }
 
-// Report whether the guest has enabled CRTC vblank interrupts yet, so the vblank
-// thread can hold off firing the ISR until the title is actually listening.
-extern "C" int EmuNv2aVblankEnabled()
+// Status aggregation is independent of master delivery masking. Never clear
+// source state or unmask the device on behalf of an ISR/DPC.
+extern "C" int EmuNv2aHardwareInterruptPending(bool SystemDisabled)
 {
-    return (EmuNv2aCachedRegister(NV_PCRTC_INTR_EN_0, 0) & EmuNv2aPcrtcIntrVblank) != 0 ? 1 : 0;
-}
-
-// Clear the CRTC vblank pending bit. The XDK display ISR acknowledges vblank via
-// legacy port I/O (in al, 0x80C0), not the PCRTC MMIO register, so nothing in the
-// guest ever clears the bit this model raises. Left set, PMC_INTR_0 reports an
-// unserviceable PCRTC interrupt forever and the title's kernel jams with
-// interrupts masked. The vblank thread calls this right after the ISR returns to
-// emulate the acknowledge the guest performed out-of-band.
-extern "C" void EmuNv2aAckVblank()
-{
-    ULONG Intr = EmuNv2aCachedRegister(NV_PCRTC_INTR_0, 0);
-    EmuNv2aStoreRegister(NV_PCRTC_INTR_0, Intr & ~EmuNv2aPcrtcIntrVblank);
-}
-
-// Re-enable master PMC interrupts. The XDK vblank path masks them (writes 0 to
-// PMC_INTR_EN) once a vblank is serviced and relies on its vblank callback to
-// re-enable them; that callback slot is null here (see the near-null recovery),
-// so without this the enable bit stays 0 and the title's vblank-wait -- which
-// only advances while PMC_INTR_EN != 0 -- deadlocks. The vblank thread restores
-// it each tick so the next synthesized vblank can be observed.
-extern "C" void EmuNv2aEnableGpuInterrupts()
-{
-    ULONG En = EmuNv2aCachedRegister(NV_PMC_INTR_EN_0, 0);
-    EmuNv2aStoreRegister(NV_PMC_INTR_EN_0, En | 0x00000001);
+    return cxbx::interrupt::HardwareLineAsserted(
+        EmuNv2aPendingPmcInterrupts(),
+        EmuNv2aCachedRegister(NV_PMC_INTR_EN_0, 0), SystemDisabled) ? 1 : 0;
 }
 
 static bool EmuNv2aRamhtLookup(ULONG Handle, ULONG* Instance, ULONG* Class)
@@ -3216,6 +3206,44 @@ static void EmuNv2aRecordMethodStat(ULONG Class, ULONG Method, ULONG Data)
         EmuNv2aDumpMethodStats("periodic");
 }
 
+// A nonzero Kelvin NOP traps into the guest graphics interrupt handler.
+// The software pusher can pass several such methods before the interrupt
+// thread runs. Keep their parameters stable through the guest's W1C and
+// retire each record only when it releases the FIFO after reading them.
+struct EmuKelvinTrap
+{
+    ULONG data, a, b;
+};
+static SRWLOCK g_TrapLock = SRWLOCK_INIT;
+static EmuKelvinTrap g_Traps[128];
+static ULONG g_TrapHead, g_TrapCount, g_ParameterA, g_ParameterB;
+static constexpr ULONG TrapCapacity = sizeof(g_Traps) / sizeof(g_Traps[0]);
+
+static void EmuPublishTrap()
+{
+    const auto& trap = g_Traps[g_TrapHead];
+    EmuNv2aStoreRegister(0x400704, NV097_NO_OPERATION); // TRAPPED_ADDR
+    EmuNv2aStoreRegister(0x400708, trap.data);
+    EmuNv2aStoreRegister(0x400108, 2); // NSOURCE data error
+    EmuNv2aStoreRegister(0x401A88, trap.a);
+    EmuNv2aStoreRegister(0x40186C, trap.b);
+    EmuNv2aStoreRegister(NV_PGRAPH_INTR, EmuNv2aCachedRegister(NV_PGRAPH_INTR, 0) | 0x00100000);
+}
+
+static void EmuReleaseTrap()
+{
+    AcquireSRWLockExclusive(&g_TrapLock);
+    if(g_TrapCount && !(EmuNv2aCachedRegister(NV_PGRAPH_INTR, 0) & 0x00100000))
+    {
+        g_TrapHead = (g_TrapHead + 1) % TrapCapacity;
+        if(--g_TrapCount)
+            EmuPublishTrap();
+        else
+            EmuNv2aStoreRegister(0x400108, 0);
+    }
+    ReleaseSRWLockExclusive(&g_TrapLock);
+}
+
 static void EmuNv2aHandlePgraphMethod(ULONG Subchannel, ULONG Method, ULONG Data)
 {
     ULONG Class = g_EmuNv2aSubchannelClass[Subchannel & 0x07];
@@ -3487,13 +3515,31 @@ static void EmuNv2aHandlePgraphMethod(ULONG Subchannel, ULONG Method, ULONG Data
         }
     }
 
-    EmuNv2aStoreRegister(NV_PGRAPH + (Method & 0x1FFC), Data);
+    // Method offsets and PGRAPH register addresses are separate spaces.
+    // In particular a NOP payload is never an interrupt status bit mask.
+    if(Class == NV_CLASS_KELVIN && Method == 0x1D8C)
+        g_ParameterA = Data;
+    if(Class == NV_CLASS_KELVIN && Method == 0x1D90)
+        g_ParameterB = Data;
+    const ULONG mirror = NV_PGRAPH + (Method & 0x1FFC);
+    if(mirror != NV_PGRAPH_INTR && mirror != NV_PGRAPH_INTR_EN &&
+       mirror != 0x400108 && mirror != 0x400704 && mirror != 0x400708 &&
+       mirror != 0x401A88 && mirror != 0x40186C)
+        EmuNv2aStoreRegister(mirror, Data);
     EmuNv2aDispatchInsertedCallback(Subchannel, Method, Data);
 
     if(Class == NV_CLASS_KELVIN && Method == NV097_NO_OPERATION && Data != 0)
     {
-        ULONG Intr = EmuNv2aCachedRegister(NV_PGRAPH_INTR, 0);
-        EmuNv2aStoreRegister(NV_PGRAPH_INTR, Intr | 0x00100000);
+        AcquireSRWLockExclusive(&g_TrapLock);
+        if(g_TrapCount < TrapCapacity)
+        {
+            g_Traps[(g_TrapHead + g_TrapCount) % TrapCapacity] = {Data, g_ParameterA, g_ParameterB};
+            if(++g_TrapCount == 1)
+                EmuPublishTrap();
+        }
+        else
+            printf("NV2A software trap overflow data=%08lX\n", Data);
+        ReleaseSRWLockExclusive(&g_TrapLock);
     }
 
     NV2A_TRACE_METHOD(Class, Method, Data);
@@ -3819,6 +3865,9 @@ static void EmuWriteMmio(ULONG Address, ULONG Size, ULONG Value)
     NV2A_TRACE_REG("wr", Offset, Value);
     cxbx::trace::RecordNv2aRegister(true, static_cast<std::uint32_t>(Offset),
                                     static_cast<std::uint32_t>(Value));
+
+    if(Offset == NV_PGRAPH_FIFO && (Value & 1))
+        EmuReleaseTrap();
 
     // A write to the CRTC scanout base flips the display to that surface; capture
     // what the guest just put on screen (path 2). The programmed value is a
@@ -4977,7 +5026,13 @@ static bool EmuNv2aTextureFormatCodeInfo(
             *Kind = 3;
             *Swizzled = true;
             return true; // SZ_A4R4G4B4
-        case 0x19:
+        case 0x19: // SZ_A8
+        case 0x1F: // LU_IMAGE_A8
+            *Bpp = 1;
+            *Kind = 6;
+            *Swizzled = Color == 0x19;
+            return true;
+        case 0x1D:
             *Bpp = 2;
             *Kind = 3;
             *Swizzled = false;
@@ -5078,6 +5133,7 @@ static ULONG EmuNv2aUnpackTexel(ULONG Raw, ULONG Kind)
             B = (Raw & 0xF) << 4;
             break;
         case 4: R = G = B = Raw & 0xFF; break;
+        case 6: R = G = B = 0xFF; A = Raw & 0xFF; break;
     }
     return (A << 24) | (R << 16) | (G << 8) | B;
 }
@@ -6586,6 +6642,18 @@ static void EmuNv2aDumpScanout(ULONG PhysicalAddress)
     ULONG Host = EmuNv2aHostPointer(PhysicalAddress);
     if(Host != 0)
         EmuContiguousBlockBase(Host, &BlockSize);
+
+    // Preserve the visible width when the guest pads each color row.
+    // Restrict this opt-in to a surface fitting in the tracked allocation.
+    const ULONG colorPitch = g_EmuNv2aSurfaceState.colorPitch;
+    const ULONG rows = g_EmuNv2aSurfaceState.clipHeight;
+    if(colorPitch > Pitch && colorPitch <= 16384 && rows && Host && BlockSize &&
+       getenv("CXBX_NV2A_SURFACE_PITCH") != nullptr)
+    {
+        const ULONG offset = Host - EmuContiguousBlockBase(Host, nullptr);
+        if(offset < BlockSize && rows <= (BlockSize - offset) / colorPitch)
+            Pitch = colorPitch;
+    }
 
     ULONG Height = g_EmuNv2aSurfaceState.clipHeight;
     if(Height == 0)
@@ -10778,6 +10846,8 @@ static bool EmuNv2aFetchPushWord(bool HostMode, ULONG BaseAddress, ULONG Address
 
 static void EmuNv2aSetPusherError(cxbx::nv2a::PfifoPusherError Error)
 {
+    printf("NV2A PFIFO fault=%u GET=%08lX PUT=%08lX\n", static_cast<unsigned>(Error),
+           EmuNv2aCachedRegister(NV_PFIFO_CACHE1_DMA_GET, 0), EmuNv2aCachedRegister(NV_PFIFO_CACHE1_DMA_PUT, 0));
     ULONG State = EmuNv2aCachedRegister(NV_PFIFO_CACHE1_DMA_STATE, 0);
     ULONG Push = EmuNv2aCachedRegister(NV_PFIFO_CACHE1_DMA_PUSH, 1);
     ULONG Intr = EmuNv2aCachedRegister(NV_PFIFO_INTR_0, 0);
@@ -10846,7 +10916,11 @@ static void EmuNv2aRunPusher()
     // straight from host memory, anchoring GET at the block base (channel init is
     // stubbed, so GET arrives uninitialized). The physical-map path is preserved
     // for the self-checking probes, which submit through the shadow aperture.
-    ULONG BlockBase = EmuContiguousBlockBase(Put, NULL);
+    // Keep DMA control flow in bus addresses, including jump targets,
+    // but fetch words through the high CPU alias of a real DMA pool.
+    const ULONG alias = Put < 0x04000000 && EmuContiguousBlockBase(Put | 0x80000000, NULL)
+        ? 0x80000000 : 0;
+    ULONG BlockBase = EmuContiguousBlockBase(Put | alias, NULL) & ~alias;
     bool HostMode = BlockBase != 0;
     ULONG BaseAddress = 0;
     ULONG Limit = 0xFFFFFFFF;
@@ -10884,7 +10958,7 @@ static void EmuNv2aRunPusher()
     if(HostMode)
     {
         MEMORY_BASIC_INFORMATION Info;
-        if(VirtualQuery((LPCVOID)Get, &Info, sizeof(Info)) == sizeof(Info) &&
+        if(VirtualQuery((LPCVOID)(Get | alias), &Info, sizeof(Info)) == sizeof(Info) &&
            Info.State == MEM_COMMIT &&
            (Info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0)
         {
@@ -10926,7 +11000,7 @@ static void EmuNv2aRunPusher()
     {
         InterlockedIncrement(&g_EmuPerfWords);
         ULONG Word = 0;
-        const ULONG FetchAddress = static_cast<ULONG>(PusherState.get);
+        const ULONG FetchAddress = static_cast<ULONG>(PusherState.get) | alias;
         LARGE_INTEGER WordStart = {}, WordMid = {};
         const bool PerfWord = EmuNv2aPerfEnabled();
         if(PerfWord)
@@ -11049,6 +11123,7 @@ static void EmuNv2aRunPusher()
 
         if(Step.kind == cxbx::nv2a::PfifoPusherStepKind::Error)
         {
+            printf("NV2A decode fault at %08lX word=%08lX host=%d\n", FetchAddress, Word, HostMode);
             EmuNv2aSetPusherError(Step.error);
             break;
         }
@@ -12237,6 +12312,21 @@ static bool EmuTryEmulateMmioAccess(LPEXCEPTION_POINTERS e)
                    e->ContextRecord->Esi - Count * Step, Count);
             fflush(stdout);
 
+            return true;
+        }
+
+        // push dword ptr [disp32], used to report PFIFO DMA errors.
+        if(AccessType == 0 && Instruction[0] == 0xFF && Instruction[1] == 0x35 &&
+           *(ULONG*)&Instruction[2] == FaultAddress)
+        {
+            const ULONG Next = e->ContextRecord->Esp - sizeof(ULONG);
+            const NT_TIB* Tib = reinterpret_cast<const NT_TIB*>(NtCurrentTeb());
+            if(Next < reinterpret_cast<ULONG>(Tib->StackLimit) ||
+               Next > reinterpret_cast<ULONG>(Tib->StackBase) - sizeof(ULONG))
+                return false;
+            *reinterpret_cast<ULONG*>(Next) = EmuReadMmio(FaultAddress, 4);
+            e->ContextRecord->Esp = Next;
+            e->ContextRecord->Eip += 6;
             return true;
         }
 
