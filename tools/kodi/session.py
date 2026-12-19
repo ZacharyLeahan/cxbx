@@ -61,6 +61,7 @@ def main():
     p.add_argument('--symbolizer', help='llvm-symbolizer for names inside Cxbx.dll')
     p.add_argument('--seconds', type=float, default=120)
     p.add_argument('--input', type=Path, help='Controller script, see browse.txt')
+    p.add_argument('--window', action='store_true', help='Show the picture and accept an XInput gamepad')
     p.add_argument('--every', type=float, default=0, help='Seconds between extra snapshots')
     p.add_argument('--stall', type=float, default=10,
                    help='Snapshot twice and stop after this long without a frame, 0 to wait (use 0 with GDB)')
@@ -81,6 +82,8 @@ def main():
     env = dict(os.environ, TMP=str(tmp), TEMP=str(tmp), **SETTINGS)
     if a.frames:
         env['CXBX_NV2A_SCANOUT_LOG'] = str(a.frames)
+    if a.window:
+        env['CXBX_NV2A_WINDOW'] = '1'
     if a.input:
         env['CXBX_INPUT_STATE_SEQUENCE'] = ''.join(a.input.read_text().split())
     env.update(e.split('=', 1) for e in a.env)
@@ -123,6 +126,8 @@ def main():
                 time.sleep(2)  # compare registers to tell a blocked thread from a busy one
                 shoot()
                 break
+    except KeyboardInterrupt:
+        print('Stopping')
     finally:
         report['reached_deadline'] = proc.poll() is None and 'stalled_after' not in report
         if proc.poll() is None:

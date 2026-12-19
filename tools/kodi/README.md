@@ -43,6 +43,8 @@ Exit 0 means frames kept arriving until the deadline without a fault, 1 an excep
 
 A stall saves two snapshots two seconds apart. Each thread has its registers, guest return candidates (possible_returns) and, with --symbolizer llvm-symbolizer.exe, Cxbx functions from the PDB (host_returns). A thread whose registers match in both files is blocked. EDI often holds the address of a contended Windows lock: edi_lock shows 0x0 when the lock is free, so a thread still parked on it lost its wakeup.
 
+Add `--window` to watch live and use an XInput gamepad. The picture is in the window titled "NV2A software rasterizer"; the second Cxbx window stays blank for Kodi. There is no keyboard mapping for this controller. Ctrl+C ends a session early and reports it as failed, because it did not reach the deadline.
+
 ### GDB breakpoints and watchpoints
 
 Guest code runs natively at its linked addresses, so an ordinary GDB can debug it. Install the MinGW GDB (`mingw-w64-x86_64-gdb` in MSYS2), start a session with `--stall 0`, and attach to the guest pid it prints.
